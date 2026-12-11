@@ -17,3 +17,15 @@ workspace/
 .DS_Store
 .idea/
 .vscode/
+
+# factory-pack: per-machine board state and lane worktrees
+.claude/factory-pack/active
+.claude/factory-pack/onboard-answers.json
+.claude/factory-pack/onboard-staged/
+.claude/factory-pack/backup/
+.claude/factory-pack/inflight/
+.claude/factory-pack/migrations/
+.claude/factory-pack/upgrade.json
+.claude/factory-pack/autopilot/
+.claude/worktrees/
+.claude/settings.json.bak-*

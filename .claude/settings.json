@@ -1,0 +1,89 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/guard-worktree-path.py"
+          },
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/guard-delete-outside.py"
+          },
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/guard-protected-push.py"
+          }
+        ]
+      },
+      {
+        "matcher": "Bash|Read|Grep",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/guard-secrets.py"
+          }
+        ]
+      },
+      {
+        "matcher": "Edit|MultiEdit|Write|NotebookEdit|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/guard-key-literals.py"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|MultiEdit|Write|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/guard-key-literals.py"
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cd \"$CLAUDE_PROJECT_DIR\" && python3 .claude/hooks/cleanup-wt.py --auto --fetch 2>/dev/null || true"
+          }
+        ]
+      }
+    ]
+  },
+  "permissions": {
+    "allow": [
+      "Bash(bash /Users/kanna/code/factory-pack/scripts/factory-pack-git-env.sh:*)",
+      "Bash(mkdir:*)",
+      "Bash(pgrep:*)",
+      "Bash(node --check:*)",
+      "Bash(factory-pack wave:*)",
+      "Bash(factory-pack stop:*)",
+      "Bash(factory-pack preflight:*)",
+      "Bash(python3 /Users/kanna/code/factory-pack/scripts/factory-pack-github-read.py:*)",
+      "Bash(/Users/kanna/code/factory-pack/scripts/factory-pack-github-read.py:*)",
+      "Bash(python3 /Users/kanna/code/factory-pack/scripts/factory-pack-verification-ready.py:*)",
+      "Bash(python3 /Users/kanna/code/factory-pack/scripts/factory-pack-skills-ready.py:*)",
+      "Bash(bash /Users/kanna/code/factory-pack/scripts/factory-pack-usage.sh:*)",
+      "Bash(bash /Users/kanna/code/factory-pack/scripts/factory-pack-host.sh:*)",
+      "Bash(python3 /Users/kanna/code/factory-pack/scripts/factory-pack-settings.py:*)",
+      "Bash(echo:*)",
+      "Bash(printf:*)",
+      "Bash(cd:*)",
+      "Bash(test:*)",
+      "Bash(bash .claude/bin/factory-pack-env-check.sh:*)",
+      "Bash(go build:*)",
+      "Bash(go vet:*)",
+      "Bash(go test:*)",
+      "Bash(make test:*)"
+    ]
+  }
+}
