@@ -1,0 +1,8 @@
+ok  	todo-service	0.299s
+ok  	todo-service/cache	(cached)
+?   	todo-service/cmd/consumer	[no test files]
+?   	todo-service/cmd/db-migrate	[no test files]
+?   	todo-service/event	[no test files]
+ok  	todo-service/internal/dbmigrate	(cached)
+?   	todo-service/migrations	[no test files]
+?   	todo-service/pgstore	[no test files]
