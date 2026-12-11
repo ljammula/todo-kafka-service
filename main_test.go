@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"todo-service/event"
 	"todo-service/pgstore"
@@ -180,6 +181,106 @@ func TestListDoneFilter(t *testing.T) {
 		t.Fatalf("no-match response = %q, want []", got)
 	}
 }
+
+func TestTodoDueDates(t *testing.T) {
+	t.Run("post includes due date and omits absent date", func(t *testing.T) {
+		resetStore()
+		withDate := handler("", http.MethodPost, `{"title":"dated","due_date":"2026-12-31"}`)
+		if withDate.Code != http.StatusCreated || !strings.Contains(withDate.Body.String(), `"due_date":"2026-12-31"`) {
+			t.Fatalf("POST with due date = %d %s", withDate.Code, withDate.Body.String())
+		}
+		withoutDate := handler("", http.MethodPost, `{"title":"undated"}`)
+		if withoutDate.Code != http.StatusCreated || strings.Contains(withoutDate.Body.String(), "due_date") {
+			t.Fatalf("POST without due date = %d %s", withoutDate.Code, withoutDate.Body.String())
+		}
+	})
+
+	t.Run("invalid dates do not mutate todos", func(t *testing.T) {
+		for _, tc := range []struct {
+			method string
+			body   string
+		}{
+			{http.MethodPost, `{"title":"new","due_date":"2026-02-30"}`},
+			{http.MethodPut, `{"title":"changed","due_date":"2026-2-03"}`},
+			{http.MethodPatch, `{"due_date":"not-a-date"}`},
+		} {
+			t.Run(tc.method, func(t *testing.T) {
+				resetStore()
+				store.todos = []Todo{{ID: "existing", Title: "original", DueDate: datePointer("2026-12-31")}}
+				before := store.List()
+				path := "/existing"
+				if tc.method == http.MethodPost {
+					path = ""
+				}
+				got := handler(path, tc.method, tc.body)
+				if got.Code != http.StatusBadRequest || !reflect.DeepEqual(store.List(), before) {
+					t.Fatalf("invalid date response = %d %s; store = %+v", got.Code, got.Body.String(), store.List())
+				}
+			})
+		}
+	})
+
+	t.Run("put replaces and patch preserves or clears date", func(t *testing.T) {
+		store = NewStoreWithClock(func() time.Time { return time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC) })
+		store.todos = []Todo{{ID: "one", Title: "before", DueDate: datePointer("2026-12-31")}}
+		if got := handler("/one", http.MethodPut, `{"title":"put","due_date":"2027-01-01"}`); got.Code != http.StatusOK {
+			t.Fatalf("PUT status = %d", got.Code)
+		}
+		if got := handler("/one", http.MethodPatch, `{"due_date":"2027-01-02"}`); got.Code != http.StatusOK || *store.todos[0].DueDate != "2027-01-02" {
+			t.Fatalf("PATCH due_date = %d, todo %+v", got.Code, store.todos[0])
+		}
+		if got := handler("/one", http.MethodPatch, `{"title":"patch"}`); got.Code != http.StatusOK || *store.todos[0].DueDate != "2027-01-02" {
+			t.Fatalf("PATCH without due_date = %d, todo %+v", got.Code, store.todos[0])
+		}
+		if got := handler("/one", http.MethodPatch, `{"due_date":null}`); got.Code != http.StatusOK || store.todos[0].DueDate != nil {
+			t.Fatalf("PATCH null due_date = %d, todo %+v", got.Code, store.todos[0])
+		}
+	})
+}
+
+func TestOverdueFilterUsesUTCClockAndCombinesWithDone(t *testing.T) {
+	resetStore()
+	store.now = func() time.Time { return time.Date(2026, 12, 9, 20, 0, 0, 0, time.FixedZone("west", -8*60*60)) }
+	store.todos = []Todo{
+		{ID: "overdue", DueDate: datePointer("2026-12-09")},
+		{ID: "today", DueDate: datePointer("2026-12-10")},
+		{ID: "future", DueDate: datePointer("2026-12-11")},
+		{ID: "undated"},
+		{ID: "done-overdue", Done: true, DueDate: datePointer("2026-12-09")},
+	}
+	for _, tc := range []struct {
+		query string
+		ids   []string
+	}{
+		{"?overdue=true", []string{"overdue"}},
+		{"?overdue=true&done=false", []string{"overdue"}},
+		{"?overdue=false", []string{"today", "future", "undated", "done-overdue"}},
+	} {
+		w := httptest.NewRecorder()
+		handleTodos(w, httptest.NewRequest(http.MethodGet, "/todos"+tc.query, nil))
+		var got []Todo
+		if w.Code != http.StatusOK || json.NewDecoder(w.Body).Decode(&got) != nil {
+			t.Fatalf("GET %s = %d %s", tc.query, w.Code, w.Body.String())
+		}
+		if len(got) != len(tc.ids) {
+			t.Fatalf("GET %s returned %+v, want IDs %v", tc.query, got, tc.ids)
+		}
+		for i, id := range tc.ids {
+			if got[i].ID != id {
+				t.Fatalf("GET %s item %d = %q, want %q", tc.query, i, got[i].ID, id)
+			}
+		}
+	}
+	for _, query := range []string{"?overdue=", "?overdue=yes", "?overdue=true&overdue=false"} {
+		w := httptest.NewRecorder()
+		handleTodos(w, httptest.NewRequest(http.MethodGet, "/todos"+query, nil))
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("GET %s status = %d, want 400", query, w.Code)
+		}
+	}
+}
+
+func datePointer(date string) *string { return &date }
 
 func TestDoneFilterDoesNotAffectItemLookup(t *testing.T) {
 	initial := Todo{ID: "wanted", Title: "keep me", Done: true}
@@ -912,9 +1013,9 @@ func TestTodosSummaryRoute(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			resetStore()
 			for _, todo := range tt.todos {
-				store.AddWithID(todo.ID, todo.Title)
+				store.AddWithID(todo.ID, todo.Title, nil)
 				if todo.Done {
-					store.Update(todo.ID, todo.Title, true)
+					store.Update(todo.ID, todo.Title, true, nil)
 				}
 			}
 			mux := http.NewServeMux()

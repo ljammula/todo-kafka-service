@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -18,18 +19,24 @@ import (
 )
 
 type Todo struct {
-	ID    string `json:"id"`
-	Title string `json:"title"`
-	Done  bool   `json:"done"`
+	ID      string  `json:"id"`
+	Title   string  `json:"title"`
+	Done    bool    `json:"done"`
+	DueDate *string `json:"due_date,omitempty"`
 }
 
 type Store struct {
 	mu    sync.RWMutex
 	todos []Todo
+	now   func() time.Time
 }
 
 func NewStore() *Store {
-	return &Store{todos: []Todo{}}
+	return NewStoreWithClock(time.Now)
+}
+
+func NewStoreWithClock(now func() time.Time) *Store {
+	return &Store{todos: []Todo{}, now: now}
 }
 
 func (s *Store) List() []Todo {
@@ -56,10 +63,10 @@ func (s *Store) FilterDone(done bool) []Todo {
 // newTodoID), rather than assigning one here, so the same id can be used
 // both for this immediate in-memory response and for the Kafka event a
 // worker later writes into Postgres under.
-func (s *Store) AddWithID(id, title string) Todo {
+func (s *Store) AddWithID(id, title string, dueDate *string) Todo {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	t := Todo{ID: id, Title: title}
+	t := Todo{ID: id, Title: title, DueDate: dueDate}
 	s.todos = append(s.todos, t)
 	return t
 }
@@ -75,13 +82,14 @@ func (s *Store) Get(id string) (Todo, bool) {
 	return Todo{}, false
 }
 
-func (s *Store) Update(id string, title string, done bool) (Todo, bool) {
+func (s *Store) Update(id string, title string, done bool, dueDate *string) (Todo, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i, t := range s.todos {
 		if t.ID == id {
 			t.Title = title
 			t.Done = done
+			t.DueDate = dueDate
 			s.todos[i] = t
 			return t, true
 		}
@@ -89,7 +97,7 @@ func (s *Store) Update(id string, title string, done bool) (Todo, bool) {
 	return Todo{}, false
 }
 
-func (s *Store) Patch(id string, title *string, done *bool) (Todo, bool) {
+func (s *Store) Patch(id string, title *string, done *bool, dueDate *string, updateDueDate bool) (Todo, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i, t := range s.todos {
@@ -100,11 +108,35 @@ func (s *Store) Patch(id string, title *string, done *bool) (Todo, bool) {
 			if done != nil {
 				t.Done = *done
 			}
+			if updateDueDate {
+				t.DueDate = dueDate
+			}
 			s.todos[i] = t
 			return t, true
 		}
 	}
 	return Todo{}, false
+}
+
+func (s *Store) FilterTodos(done *bool, overdue *bool) []Todo {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	today := ""
+	if overdue != nil {
+		today = s.now().UTC().Format("2006-01-02")
+	}
+	out := make([]Todo, 0)
+	for _, todo := range s.todos {
+		if done != nil && todo.Done != *done {
+			continue
+		}
+		todoIsOverdue := !todo.Done && todo.DueDate != nil && *todo.DueDate < today
+		if overdue != nil && todoIsOverdue != *overdue {
+			continue
+		}
+		out = append(out, todo)
+	}
+	return out
 }
 
 func (s *Store) Delete(id string) bool {
@@ -141,14 +173,11 @@ type DurableLister interface {
 var durableStore DurableLister
 
 func handleTodoCollection(w http.ResponseWriter, r *http.Request) {
-	doneValues, hasDone := r.URL.Query()["done"]
-	var done bool
-	if hasDone {
-		if len(doneValues) != 1 || (doneValues[0] != "true" && doneValues[0] != "false") {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		done = doneValues[0] == "true"
+	done, hasDone, validDone := boolFilter(r, "done")
+	overdue, hasOverdue, validOverdue := boolFilter(r, "overdue")
+	if !validDone || !validOverdue {
+		w.WriteHeader(http.StatusBadRequest)
+		return
 	}
 
 	values, present := r.URL.Query()["limit"]
@@ -162,21 +191,80 @@ func handleTodoCollection(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		todos := store.List()
-		if hasDone {
-			todos = store.FilterDone(done)
-		}
+		todos := filteredTodos(done, hasDone, overdue, hasOverdue)
 		if limit < len(todos) {
 			todos = todos[:limit]
 		}
 		jsonNewline(todos, w)
 		return
 	}
-	if hasDone {
-		jsonNewline(store.FilterDone(done), w)
-		return
+	jsonNewline(filteredTodos(done, hasDone, overdue, hasOverdue), w)
+}
+
+func boolFilter(r *http.Request, name string) (bool, bool, bool) {
+	values, present := r.URL.Query()[name]
+	if !present {
+		return false, false, true
 	}
-	jsonNewline(store.List(), w)
+	if len(values) != 1 || (values[0] != "true" && values[0] != "false") {
+		return false, true, false
+	}
+	return values[0] == "true", true, true
+}
+
+func filteredTodos(done bool, hasDone bool, overdue bool, hasOverdue bool) []Todo {
+	var doneFilter *bool
+	var overdueFilter *bool
+	if hasDone {
+		doneFilter = &done
+	}
+	if hasOverdue {
+		overdueFilter = &overdue
+	}
+	return store.FilterTodos(doneFilter, overdueFilter)
+}
+
+func parseDueDate(value json.RawMessage, allowNull bool) (*string, bool, bool) {
+	if len(value) == 0 {
+		return nil, false, true
+	}
+	if strings.TrimSpace(string(value)) == "null" {
+		return nil, true, allowNull
+	}
+	var date string
+	if json.Unmarshal(value, &date) != nil {
+		return nil, true, false
+	}
+	parsed, err := time.Parse("2006-01-02", date)
+	if err != nil || parsed.Format("2006-01-02") != date {
+		return nil, true, false
+	}
+	return &date, true, true
+}
+
+func decodeCreateTodo(bodyReader io.Reader) (string, *string, bool) {
+	var body struct {
+		Title   string          `json:"title"`
+		DueDate json.RawMessage `json:"due_date"`
+	}
+	if json.NewDecoder(bodyReader).Decode(&body) != nil || titleIsWhitespaceOnly(body.Title) {
+		return "", nil, false
+	}
+	dueDate, _, validDueDate := parseDueDate(body.DueDate, false)
+	return body.Title, dueDate, validDueDate
+}
+
+func decodeReplaceTodo(bodyReader io.Reader) (string, bool, *string, bool) {
+	var body struct {
+		Title   string          `json:"title"`
+		Done    bool            `json:"done"`
+		DueDate json.RawMessage `json:"due_date"`
+	}
+	if json.NewDecoder(bodyReader).Decode(&body) != nil || titleIsWhitespaceOnly(body.Title) {
+		return "", false, nil, false
+	}
+	dueDate, _, validDueDate := parseDueDate(body.DueDate, false)
+	return body.Title, body.Done, dueDate, validDueDate
 }
 
 func handleTodos(w http.ResponseWriter, r *http.Request) {
@@ -199,8 +287,8 @@ func handleTodos(w http.ResponseWriter, r *http.Request) {
 		return
 
 	case http.MethodPost:
-		var body struct{ Title string }
-		if json.NewDecoder(r.Body).Decode(&body) != nil || titleIsWhitespaceOnly(body.Title) {
+		title, dueDate, valid := decodeCreateTodo(r.Body)
+		if !valid {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -216,7 +304,7 @@ func handleTodos(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if key != "" {
-			prior, err := idempotency.Claim(r.Context(), key, body.Title)
+			prior, err := idempotency.Claim(r.Context(), key, title)
 			if err != nil {
 				// Without the lookup there is no way to tell a retry from
 				// a new request, so refuse rather than risk a duplicate.
@@ -227,7 +315,7 @@ func handleTodos(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case prior == nil:
 				// Claimed: fall through and create the todo.
-			case prior.Title != body.Title:
+			case prior.Title != title:
 				w.WriteHeader(http.StatusUnprocessableEntity)
 				return
 			case prior.Todo == nil:
@@ -249,7 +337,7 @@ func handleTodos(w http.ResponseWriter, r *http.Request) {
 		// event is confirmed queued.
 		id := newTodoID()
 		publishCtx, cancel := context.WithTimeout(keyCtx, publishTimeout)
-		err := publisher.Publish(publishCtx, event.TodoCreated{ID: id, Title: body.Title, CreatedAt: time.Now().UTC()})
+		err := publisher.Publish(publishCtx, event.TodoCreated{ID: id, Title: title, CreatedAt: time.Now().UTC()})
 		cancel()
 		if err != nil {
 			log.Printf("publish todo.created for %s: %v", id, err)
@@ -263,12 +351,12 @@ func handleTodos(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadGateway)
 			return
 		}
-		t := store.AddWithID(id, body.Title)
+		t := store.AddWithID(id, title, dueDate)
 		if key != "" {
 			// The event is already published, so a failure here is logged,
 			// not returned: an error response would invite the very retry
 			// this key exists to absorb.
-			if err := idempotency.Complete(keyCtx, key, idempotencyRecord{Title: body.Title, Todo: &t}); err != nil {
+			if err := idempotency.Complete(keyCtx, key, idempotencyRecord{Title: title, Todo: &t}); err != nil {
 				log.Printf("complete idempotency key for %s: %v", id, err)
 			}
 		}
@@ -281,15 +369,12 @@ func handleTodos(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		var body struct {
-			Title string `json:"title"`
-			Done  bool   `json:"done"`
-		}
-		if json.NewDecoder(r.Body).Decode(&body) != nil || titleIsWhitespaceOnly(body.Title) {
+		title, done, dueDate, valid := decodeReplaceTodo(r.Body)
+		if !valid {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if t, ok := store.Update(path, body.Title, body.Done); ok {
+		if t, ok := store.Update(path, title, done, dueDate); ok {
 			jsonNewline(t, w)
 			return
 		}
@@ -302,14 +387,16 @@ func handleTodos(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var body struct {
-			Title *string `json:"title"`
-			Done  *bool   `json:"done"`
+			Title   *string         `json:"title"`
+			Done    *bool           `json:"done"`
+			DueDate json.RawMessage `json:"due_date"`
 		}
 		if json.NewDecoder(r.Body).Decode(&body) != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if body.Title == nil && body.Done == nil {
+		dueDate, updateDueDate, validDueDate := parseDueDate(body.DueDate, true)
+		if !validDueDate || (body.Title == nil && body.Done == nil && !updateDueDate) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -317,7 +404,7 @@ func handleTodos(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if t, ok := store.Patch(path, body.Title, body.Done); ok {
+		if t, ok := store.Patch(path, body.Title, body.Done, dueDate, updateDueDate); ok {
 			jsonNewline(t, w)
 			return
 		}
