@@ -1,0 +1,95 @@
+{
+  "version": 1,
+  "description": "todo-kafka-service build pipeline",
+  "mirror": {
+    "projects": false
+  },
+  "worker_backend": "codex",
+  "host": "claude",
+  "model_tier": "medium",
+  "target": {
+    "type": "repo",
+    "url": null
+  },
+  "repo": {
+    "path": ".",
+    "remote": "https://github.com/ljammula/todo-kafka-service"
+  },
+  "base_branch": "main",
+  "timezone": "America/Chicago",
+  "columns": [
+    "Backlog",
+    "Ready",
+    "Building",
+    "QA",
+    "Review",
+    "Blocked",
+    "Done"
+  ],
+  "labels": [
+    "qa",
+    "bug",
+    "feature"
+  ],
+  "paths": {
+    "project_md": "docs/factory-pack/PROJECT.md",
+    "pre_flight_md": "docs/factory-pack/pre-flight.md",
+    "runs_dir": "docs/factory-pack/runs"
+  },
+  "human_approves_merge": false,
+  "merge_policy": {
+    "default": "human",
+    "auto_max_lines": 400,
+    "always_human_add": {},
+    "allow_auto_on_production": false
+  },
+  "migrations": {
+    "globs": [
+      "migrations/*.sql",
+      "**/migrations/*.sql"
+    ],
+    "allowed_envs": [
+      "test",
+      "staging"
+    ],
+    "target_env": "live",
+    "commands": {
+      "test": "-"
+    },
+    "checks": {},
+    "human_steps": []
+  },
+  "no_progress_cycles": 6,
+  "truth_gate": "non-trivial",
+  "truth_threshold": 70,
+  "usage_pause_pct": 95,
+  "verify_commands": [
+    "go build ./... && go vet ./... && go test ./..."
+  ],
+  "max_workers": 0,
+  "rebuild_cap": 2,
+  "block_rate_alert_pct": 30,
+  "collect": {
+    "sources": [
+      "architecture"
+    ],
+    "window_days": 14,
+    "architecture": {
+      "max_findings": 5
+    },
+    "custom": []
+  },
+  "notifications": {
+    "channel": "session",
+    "chat_id": null,
+    "bot_identity": "ljammula"
+  },
+  "verify_sandbox": "proxy",
+  "egress": {
+    "registries": [
+      "proxy.golang.org",
+      "sum.golang.org",
+      "storage.googleapis.com"
+    ]
+  }
+}

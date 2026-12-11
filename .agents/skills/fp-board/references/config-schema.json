@@ -1,0 +1,632 @@
+// This file is a REFERENCE DOC, not parsed by the skill at runtime. It uses
+// JSON5-style `//` line comments to inline field notes from spec §4 alongside
+// the schema. Strip comments before validating an actual config file as JSON.
+//
+// One config per GitHub project this repo drives, written to
+// `.claude/factory-pack/configs/<slug>.json` (committed). The active
+// pointer `.claude/factory-pack/active` is gitignored and per-machine.
+
+{
+  "version": 1,
+
+  // Short scannable label shown when multiple configs are listed.
+  // E.g. "staging QA" or "admin build pipeline".
+  "description": "<short scannable label, e.g. 'staging QA' or 'admin build pipeline'>",
+
+  // The board is the local store (factory_pack/board.py); a GitHub Project is only a one-way mirror of it.
+  // `mirror.projects` is required (`config approve` refuses a config without it). It is false for a new config:
+  // onboarding then makes no GitHub Project call and files its issues onto the store with `factory-pack card add`.
+  "mirror": { "projects": false },
+
+  // Read only when `mirror.projects` is true.
+  "project": {
+    "owner": "<github-owner>",
+    "title": "<project title on GitHub>",
+    // Required with the mirror; the GitHub CLI's project commands take a number, not a title (titles aren't unique).
+    "number": 0
+  },
+
+  // No `variant` (removed in v3.0.0). Every board has the same columns, and a
+  // card's label picks its lane — see `labels` below. Onboard's upgrade deletes a
+  // leftover `variant`; the wave planner refuses "qa-only" until it is gone.
+
+  // Worker dispatch backend. "workflow" (default) drains waves in-session via
+  // the factory-pack-wave dynamic workflow (references/run-workflow.md);
+  // requires dynamic workflows enabled in /config. "claude" runs each lane as Claude Code
+  // in the pack's box (see the `claude` block below). "codex" and "copilot" use
+  // the unattended dispatcher (the pack's factory-pack-run.sh, started by `factory-pack run`): one headless Codex or Copilot CLI lane (the pack's factory-pack-codex-lane.sh --codex|--copilot
+  // --grade, the `model_tier` ladder), per lane — explicit opt-in only; the dispatcher
+  // refuses to run (exit 78) unless one of them is set here.
+  "worker_backend": "workflow",
+
+  // Agent host this project runs on: "claude" | "codex" | "opencode". Separate from
+  // worker_backend. Onboard and setup's fix ALWAYS write it (setup fills a missing key
+  // from --host and never replaces a set one); setup's check flags any other value.
+  // `factory-pack-host.sh --config <this file>` uses it only when FACTORY_PACK_HOST and
+  // every env sign (Codex ids, OPENCODE, CLAUDECODE) are absent. See docs/hosts.md.
+  "host": "claude",
+
+  // Optional post-completion adapter; never bundles or installs the external skill.
+  // Runs only after selected work is verified merged and no work/approvals remain.
+  // The supervising host checks the resulting diff; the helper itself is read-only.
+  "calibration": {
+    "enabled": false,
+    "mode": "apply-existing",
+    // null discovers only installed calibrate skills in known project/user skill roots.
+    // Otherwise use the installed SKILL.md path (repo-relative, absolute, or ~/...).
+    "skill_path": null,
+    // Explicit EXISTING canonical SKILL.md paths; no wrappers or symlink aliases.
+    // Empty/missing targets skip learning. AGENTS.md/CLAUDE.md/new skills still need approval.
+    "allowed_skill_paths": []
+  },
+
+  // Default model ladder for lane workers, indexed by card complexity from
+  // the classify router. Overridden per run by `factory-pack run --low|--high`.
+  //   "low"    — haiku (low) / sonnet (medium) / opus (high)
+  //   "medium" — (default) sonnet / opus / opus
+  //   "high"   — opus for every card
+  "model_tier": "medium",
+
+  // Optional Codex lane settings. Used by explicit `run --codex` and usage
+  // fallback; never selects the backend or grants Review/merge ownership.
+  "codex": {
+    // Optional model name passed to `codex exec -m` for every card, over the
+    // Codex ladder. `--codex=<model>` wins; absent/null lets the ladder pick
+    // (run tier x card grade, see scripts/factory_pack/grade.py).
+    "model": null,
+    // Optional cells over the Codex ladder: run tier -> card grade -> model, each
+    // low|medium|high; a cell left out keeps the built-in model. Use it to hold a board
+    // to the models its account allows, e.g. {"medium": {"high": "gpt-5.6-terra"}}.
+    "ladder": null,
+    // Optional model the router grades cards with (default gpt-6-luna).
+    "grade_model": null,
+    // "workspace" (default): lanes run in the pack's box (factory-pack-contain.sh --model codex): write only the
+    // lane's tree and its git dir, a copy of the ChatGPT sign-in with the refresh token blanked in the lane's own
+    // home (removed at reap), egress only chatgpt.com and the board's registries. "off": the uncontained profile
+    // (the secret paths stay closed), for a board whose checks launch a browser or Electron, which macOS's
+    // sandbox stops at startup. Approvals are never asked either way.
+    "sandbox": "workspace",
+    // The Codex account's label (default "default"). Boards that name the same account share
+    // its cap below, across every board on this machine.
+    "account": "default",
+    // Most lanes of this account running at once (default 2). A dispatch over the cap waits a tick.
+    "max_concurrent_lanes": 2,
+    // The `codex-local` fallback rung: Codex pointed at a model served on this network.
+    // Required when `fallback` lists "codex-local". Refused at run until its provider route through the
+    // lane box is built (never run unboxed).
+    "local_provider": {"name": "local", "base_url": "http://127.0.0.1:8080/v1"},
+    "local_model": "qwen3-coder"
+  },
+
+  // The Codex lanes' fallback ladder, first rung first (default: the board's backend alone, no fallback).
+  // Rungs: "claude" (the board's Claude account, claude.model required), "codex" (the account), "codex-local" (codex.local_provider and codex.local_model; the account
+  // cap does not apply). A lane that ends on a usage limit limits its rung until the reset; the next
+  // dispatch takes the first rung that is not limited. Any other rung is refused (exit 66).
+  "fallback": ["codex"],
+
+  // Optional (default false). The autopilot's held-test author and criteria drafter run on Claude, in the pack's box, on
+  // the lane token. A board whose lanes run on Claude too (worker_backend "claude", or a Claude rung in `fallback`) is
+  // refused at `config approve` unless this is true: held tests are meant to come from another model family than
+  // the code. With true, `autopilot.holdout_model` must still not be the model the lanes run (claude.model).
+  "single_vendor": false,
+
+  // Optional Copilot CLI lane settings, for worker_backend "copilot" (factory-pack).
+  "copilot": {
+    // Optional model passed to `copilot --model` for every card. Absent/null: the
+    // ladder picks an Auto routing profile per card (`--model auto --auto-tier
+    // efficiency|balance|intelligence`), which works on accounts that offer only Auto.
+    "model": null,
+    // The whole Copilot process runs under the pack's wrapper (factory-pack-contain.sh --model copilot)
+    // with an allow-listed environment and its own COPILOT_HOME. "on" (default): writes only to the
+    // project and the lane's own folders, no write to ~/.factory-pack, secrets unreadable, no keychain,
+    // no loopback services. "off", for a board whose checks launch a browser or Electron: UNCONTAINED,
+    // like codex.sandbox "off" (it reaches everything your account can); the runner warns at start and the
+    // autopilot refuses the board. Tools, paths and URLs are allowed without prompts (`--allow-all`).
+    "sandbox": "on",
+    // Optional cap on AI credits per lane (`--max-ai-credits`, at least 30). null: no cap.
+    "max_ai_credits": null
+  },
+
+  // Optional Claude lane settings, for worker_backend "claude" (Claude Code lanes in the pack's
+  // box, on your own Claude subscription through `factory-pack lane-token set --claude`: run
+  // `claude setup-token` first; the lane never uses your login), and for headless
+  // `factory-pack <verb>` sessions on Claude (factory-pack, #13). A "claude" board needs `claude.model`
+  // (no default; a model name such as "claude-sonnet-5-5"), `claude.sandbox` absent or "on", and its lanes
+  // share the subscription's 5-hour limit with your own sessions: a usage limit is a wait, not a failure.
+  // Defaults taken for this backend: permissions bypassed inside the box (the box is the bound, Claude's own sandbox
+  // off), WebSearch and WebFetch off, up to `claude.max_concurrent_lanes` (default 2) lanes per `claude.account`
+  // (default "default"). In `lane_network` "window" (the default) any new host listener (a dev server, a test
+  // run) stops every running Claude lane (host-listener, exit 125; three stops hold the card); "strict" avoids that.
+  // Headless sessions run the
+  // project's code uncontained; the contained backends are "claude", "codex" and "copilot". git's program-running
+  // and other-repository forms (-c, config, --git-dir, --upload-pack, --exec, submodule…)
+  // are denied either way, as speed bumps, not a boundary.
+  "claude": {
+    // "off" (default). "on" is experimental: each Bash command runs in Claude Code's own
+    // sandbox (Seatbelt on macOS; bubblewrap and socat on Linux, or the lane refuses to
+    // start): writes only the checkout and temp, network only to GitHub, npm, PyPI and
+    // sandbox_domains, never the sign-in and key paths verify_sandbox hides; the forge CLI gets
+    // GH_TOKEN and an empty config. It cannot run the Build lane yet: the sandbox protects
+    // .git/worktrees and .git/config, so `git worktree add` and worktree commits fail.
+    // For a "claude" board only absent or "on" (its lanes always run in the box).
+    "sandbox": "off",
+    // Required for worker_backend "claude" (no default): the model every lane runs, `claude --model`.
+    "model": "claude-sonnet-5-5",
+    // Optional extra hosts sandboxed commands may reach (a Go or Cargo registry).
+    "sandbox_domains": []
+  },
+
+  "target": {
+    // "repo" | "repo+url". A board always drives a repo; `url` is the live or
+    // preview site the Tester may also hit. Testing a live site with no repo is
+    // not a board: run `/fp-qa <url>` on its own.
+    "type": "repo",
+    "url": null
+  },
+
+  // `{path, remote}`. `remote` can be `null` for local-only (no pull requests).
+  "repo": { "path": ".", "remote": "https://github.com/<owner>/<repo>" },
+
+  // The branch all per-issue branches are cut from and squash-merged back into.
+  // Default `"main"`. Onboard warns and suggests `"staging"` or `"develop"` if
+  // `main` appears to be production.
+  "base_branch": "main",
+
+  // IANA time zone for the times factory-pack writes (the PR body's Iteration
+  // history, via the host's PR-body helper). GitHub markdown cannot run
+  // JavaScript, so a time is fixed when a lane writes it — in this zone.
+  // Onboard sets it to the machine's zone. Absent → the machine's local zone.
+  "timezone": "America/Toronto",
+
+  // Names of the Status options on the project, always all seven (v3.0.0).
+  // Aliases tolerated; canonicalized at read time. There is no Skipped column:
+  // a card dropped on purpose is closed as not planned and moved to Done with a
+  // 🤷 comment. Onboard adds any missing option and keeps every card.
+  "columns": ["Backlog", "Ready", "Building", "QA", "Review", "Blocked", "Done"],
+
+  // The three type labels (v3.0.0). Onboard creates them on the repo. Routing:
+  //   qa      → Ready → QA → Review → Done (skips Building: test what exists)
+  //   bug     → Ready → Building → QA → Review → Done
+  //   feature → same as bug
+  //   none    → built, like feature; the classifier adds feature or bug
+  // Fixed, not configurable; listed here so a reader sees the whole contract.
+  "labels": ["qa", "bug", "feature"],
+
+  "paths": {
+    // `null` when the project has no PROJECT.md.
+    "project_md": null,
+    // Written only by `lint`. `null`, or a file that does not exist, means nothing to check.
+    "pre_flight_md": "docs/factory-pack/pre-flight.md",
+    // The project's evidence folder: QA evidence a branch commits, and the receipts a supervising skill host writes
+    // (calibration). The runner's own manifest and worker logs are in the board's private folder, not here.
+    "runs_dir": "docs/factory-pack/runs"
+  },
+
+  // When `true`, Reviewer marks the PR ready but does NOT squash-merge; a
+  // human must click merge. Card auto-moves to Done when the PR is merged
+  // externally. Default `false`. Legacy switch: new configs leave it `false`
+  // and use `merge_policy`, whose default is "auto". Set its default to
+  // "human" explicitly when every merge should require human approval.
+  //
+  // On the workflow backend the orchestrator runs `factory-pack merge <card>` for each card a
+  // Reviewer ends `ready`; no lane merges. See references/run-workflow.md → "Mid-run permission prompts".
+  "human_approves_merge": false,
+
+  // factory-pack lights-off (notes/plan-2026-12-03-lights-off.md). Absent or enabled
+  // false → the board behaves exactly as before. Enabled: `factory-pack autopilot`
+  // (scripts/factory-pack-autopilot.py + .sh) takes issues from `label` by a trusted
+  // author (a policy word in the text is a note on the card, never a refusal), writes a hidden holdout suite with `claude -p`
+  // (red on the base) and moves the card to Ready; posts `factory/holdout` on card PR
+  // heads; the merge gate requires it; watches the base and reverts a red merge.
+  "autopilot": {
+    "enabled": false,
+    "label": "factory:auto",
+    // Required: only these GitHub logins' issues are taken. Empty → nothing is taken.
+    "trusted_authors": ["<login>"],
+    "cards_per_day": 10,
+    // The held-test author's and the criteria drafter's wall clock is limits.wall_clock_minutes.holdout and .criteria
+    // (the retired holdout_timeout_seconds is refused).
+    // The Claude model of both, run in the box on `factory-pack lane-token set --claude` (never your own login).
+    "holdout_model": "sonnet",
+    // The merge gate waits this long for the status, polling every holdout_poll_seconds,
+    // then exits 4 (retry later). false → the gate does not ask (not lights-off).
+    "holdout_required": true,
+    "holdout_wait_seconds": 1200,
+    "holdout_poll_seconds": 30,
+    // Reverts in 24 h that write the board's STOP file.
+    "revert_breaker": 2,
+    // A Blocked autopilot card goes back to Ready this many times, then is parked.
+    "retry_blocked": 1,
+    "report_issue_title": "Factory report",
+    // The person does the final PR review and merge (default). Needs merge_policy.default
+    // "human" (or human_approves_merge); otherwise the autopilot refuses to run. Cards whose
+    // PR waits for that person are never retried or parked, and the report lists them.
+    "human_merge": true
+    // "policy_note_terms": replaces the default list of note words in factory-pack-autopilot.py
+  },
+
+  // Who merges what (v2.6.0). Evaluated by the merge gate (via
+  // factory-pack-merge-policy.py) on every merge; `human_approves_merge: true`
+  // still overrides it and makes the Reviewer stop before the gate.
+  // Absent → the defaults below apply.
+  "merge_policy": {
+    // "auto" (default): normal changes merge on a clean review.
+    // "human": every PR requires human approval (gate exits 7 → Blocked).
+    // A human can merge it or approve the pinned request for the next wave.
+    // Onboard recommends "human" when base_branch is production-detected.
+    "default": "auto",
+    // Small PRs by design. A PR with more changed lines (additions +
+    // deletions) than this waits for a human: Blocked 🙋 "big PR — please
+    // review". Default 400; 0 = no size cap. Files matching size_exclude and
+    // migration files (migrations.globs) do not count; migration lines are
+    // reported separately. Builders keep PRs under this cap and lint flags
+    // tickets likely to exceed it (references/lint.md → "Too big").
+    "auto_max_lines": 400,
+    // Globs left out of the size count, matched against the file itself
+    // (merge_policy.file_match: exact case, never a directory above it, so
+    // `**/*.snap` does not leave out `src/a.snap/x.js`). Setting this replaces
+    // the defaults below; [] counts every file.
+    "size_exclude": [
+      "**/package-lock.json", "**/yarn.lock", "**/pnpm-lock.yaml", "**/bun.lockb", "**/bun.lock",
+      "**/npm-shrinkwrap.json", "**/Cargo.lock", "**/poetry.lock", "**/uv.lock", "**/Pipfile.lock",
+      "**/Gemfile.lock", "**/composer.lock", "**/go.sum", "**/Podfile.lock", "**/pubspec.lock",
+      "**/generated/**", "**/__generated__/**", "**/*.generated.*", "**/*.gen.*",
+      "**/*.min.js", "**/*.min.css", "**/*.map", "**/*.pb.go", "**/*_pb2.py",
+      "**/__snapshots__/**", "**/*.snap"
+    ],
+    // ALWAYS human, whatever `default` says. A PR matching ANY label, path glob
+    // or keyword (case-insensitive, searched in the diff's ADDED lines only) of
+    // a category exits the gate 7: no merge, card → Blocked 🙋 (the human merges
+    // it, or runs `factory-pack approve` on the host and the next wave merges).
+    // Setting this key replaces the whole default set; {} turns it off. To keep
+    // the defaults and add or override one category, use `always_human_add`
+    // (a category set to null there drops it). The defaults below are abridged:
+    // factory-pack-merge-policy.py DEFAULT_ALWAYS_HUMAN is the full list.
+    // Globs are gitignore patterns (merge_policy.glob_match, which answers as `git check-ignore --no-index`
+    // does with core.ignoreCase on: `Makefile` also matches `makefile`): `*`, `?` and `[...]` stay in one path segment, `**/` = any dirs (incl. none), a trailing `/**` =
+    // everything under; a pattern with no `/` matches at any depth, and one matching a directory matches
+    // everything under it (`.github/*` covers `.github/workflows/ci.yml`). Deliberately wider than git:
+    // `x/**` also matches `x`. A pattern the matcher cannot read protects every path: `config approve`
+    // and the gate (exit 2) refuse it.
+    "always_human": {
+      "money":  { "labels": ["money", "payments", "billing", "pricing"],
+                  "paths": ["**/billing/**", "**/payments/**", "**/stripe/**", "**/checkout/**"],
+                  "keywords": ["stripe.", "payment_intent", "price_id", "invoice.create"] },
+      "auth":   { "labels": ["auth", "security"],
+                  "paths": ["**/auth/**", "**/authz/**", "**/permissions/**"],
+                  "keywords": ["jwt.sign", "bcrypt", "password_hash", "service_role"] },
+      // Destructive schema changes ONLY (DROP / TRUNCATE / RENAME, or the
+      // `schema` label) need a human. Additive migrations (new table, new
+      // column, new index) are not "schema": they follow the `migrations` DB-env
+      // rule below. A live database is always human, whatever the change.
+      "schema": { "labels": ["schema", "destructive"],
+                  "paths": [],
+                  "keywords": ["drop table", "drop column", "truncate table", "rename column", "drop schema"] },
+      // factory-pack: risk by what the change touches.
+      "ci":     { "labels": ["ci"], "paths": [".github/workflows/**", ".gitlab-ci.yml", ".circleci/**", "…"] },
+      "deploy": { "labels": ["deploy"], "paths": ["**/Dockerfile", "**/docker-compose*.yml", "fly.toml", "vercel.json", "eas.json", "…"] },
+      "infra":  { "labels": ["infra"], "paths": ["**/*.tf", "**/k8s/**", "**/helm/**", "infra/**", "…"] },
+      // deps, tests and test-config are built from LANGUAGE_CONVENTIONS in
+      // factory-pack-merge-policy.py (Go, JS/TS, Python, Rust, JVM, Ruby, PHP, .NET,
+      // Swift, Dart, Elixir, C/C++): a language is one entry there.
+      //   deps: any dependency manifest or lockfile.
+      //   tests (weakening_only): a test deleted, renamed away or losing lines, or a
+      //     skip marker added (keyword_groups: each language's markers only in its own
+      //     test files). Adding tests merges.
+      //   test-config: a test runner's config, the Makefile, .factory/**: any change.
+      // A language or tool the table lacks: add its paths per project with
+      // always_human_add, e.g.
+      //   "always_human_add": { "zig-tests": { "weakening_only": true, "paths": ["**/*_test.zig"],
+      //     "keyword_groups": [{ "paths": ["**/*_test.zig"], "keywords": ["error.skipzigtest"] }] } }
+      // The agents' own instructions, skills, hooks and board config, in any case
+      // (scripts/factory_pack/pathrule.py). This category applies whatever always_human
+      // sets; paths given here add to it.
+      "agent-config": { "paths": ["agents.md", "claude.md", ".claude", ".agents", ".codex", "/.mcp.json", "/skills", "…"] }
+    },
+    // Added to (or replacing one of) the categories in force; null drops one.
+    // Example: { "deps": null } lets dependency changes auto-merge again.
+    "always_human_add": {},
+    // true only when the user explicitly chose auto-merge onto a
+    // production-detected base in onboard. run.md's production-merge guard
+    // refuses to start otherwise.
+    "allow_auto_on_production": false
+  },
+
+  // Database migrations at merge time (v2.6.0). A PR touching `globs` is a
+  // migration PR. Inside the merge lock, after verify_commands pass, the gate
+  // runs commands[env] for every env in allowed_envs, then merges. It exits 8
+  // (🙋 needs you → Blocked, block-template.md) instead when: target_env is not
+  // in allowed_envs, an allowed command fails, target_env is allowed but has no
+  // command, or human_steps is non-empty. A `needs-you: <command>` line in the
+  // PR body does the same for any PR. A person runs `factory-pack approve` on
+  // the host for the current head and steps (block-template.md); the gate
+  // reads only the board's approvals.jsonl, and a comment or label never authorizes it.
+  // In one line, for the user: the robot migrates the DBs you allow to test its
+  // work; a live database, or a destructive schema change, waits for you.
+  "migrations": {
+    "globs": ["supabase/migrations/**", "prisma/migrations/**", "drizzle/**",
+              "**/migrations/*.sql", "db/migrate/**", "alembic/versions/**"],
+    // Which databases the robot may migrate. Any of "test", "staging", "live".
+    // Default ["test", "staging"]. Onboard asks (multi-select).
+    "allowed_envs": ["test", "staging"],
+    // The env that merging into base_branch deploys to. Default: "live" when
+    // base_branch is main/master, else "staging".
+    "target_env": "staging",
+    // Run from the root of the verified scratch worktree. "-" = the deploy
+    // pipeline applies it, nothing to run. Secrets never go in this file. Nor
+    // can they come from the session's environment: every lane agent's Bash
+    // call is a fresh shell and nothing loads .env. Resolve the URL from the
+    // project's own .env, with an absolute path (the gate runs in a scratch
+    // worktree), falling back from the variable to the file:
+    //   "${LIVE_DB_URL:-$(sed -n 's/^LIVE_DB_URL=//p' /abs/repo/.env)}"
+    "commands": {
+      "test": "npm run db:migrate -- --env test",
+      "staging": "supabase db push --db-url \"$STAGING_DB_URL\"",
+      "live": "supabase db push --db-url \"${LIVE_DB_URL:-$(sed -n 's/^LIVE_DB_URL=//p' /abs/repo/.env)}\""
+    },
+    // Read-only proof per env that the command above can reach its database,
+    // resolved the same way. The run preconditions run each one before the
+    // first wave (run-workflow.md → Preconditions); a failure halts the run
+    // there, not at merge time after a whole wave of work.
+    "checks": {
+      "live": "supabase migration list --db-url \"${LIVE_DB_URL:-$(sed -n 's/^LIVE_DB_URL=//p' /abs/repo/.env)}\""
+    },
+    // Extra human-only steps every migration PR needs (e.g. a backfill).
+    "human_steps": []
+  },
+
+  // ── Runaway controls (v2.0.0).
+  // Halt after this many consecutive dispatch cycles in which NO card reached
+  // Done, none first entered QA, Review, ready, merging or Done (read from the store's event log; re-entering a
+  // state after a bounce is not new, and a restart gives no fresh credit) and no QA or Review bounce named a finding the
+  // board had not recorded (factory_pack/findings.py, factory_pack/progress.py; CLAIMS C-25 names its gap). A board
+  // whose only unsettled cards are held for a person (the merge gate's exit 7 or 8) counts no cycle. Progress is never lane
+  // occupancy: a pipeline that is 100% busy and lands nothing is precisely the
+  // runaway this gate exists to catch. Default `6`. Under the unattended runner a
+  // lane that stops at the Claude usage limit is not a cycle: the runner refunds
+  // it (and its `limits.dispatches_per_run` count) and sleeps until the reset the message names.
+  "no_progress_cycles": 6,
+
+  // ── Limits (factory_pack/limits.py), enforced by the unattended runner; the workflow backend never reads them.
+  //   wall_clock_minutes: a lane's deadline after its dispatch, per kind. The lane launcher stops the lane at it
+  //     (cause `timeout`), and the runner stops a launcher still alive a minute later; a timed-out lane is dispatched
+  //     again once, then the card is held (cause `timeout`). holdout and criteria bound the autopilot's held-test
+  //     author and criteria drafter, holdout also the held suite's run.
+  //   dispatches_per_card: a card whose lanes of a kind since a person last queued it reach this is held (cause
+  //     `dispatch-limit`). A lane stopped by a usage limit, a sign-in or a host listener is not counted.
+  //   dispatches_per_run: hard ceiling on one run's dispatches; the loop halts with a runaway summary at it. `0`
+  //     disables it. Bounds worst-case spend even when a board trickles just enough Done movement to keep resetting
+  //     `no_progress_cycles`.
+  //   host_listener_stops: a card whose lanes were stopped this often for a listener on the host is held (cause
+  //     `host-listener`).
+  //   backend_cause_stops: a card whose last lanes, this many in a row, each ended on a usage limit or a sign-in is
+  //     held with that cause (a real account limit waits out its reset and meets one card once per window).
+  // The retired `max_dispatches` is refused (use limits.dispatches_per_run).
+  "limits": {
+    "wall_clock_minutes": {"build": 90, "qa": 45, "review": 30, "holdout": 20, "criteria": 10, "grade": 5},
+    "dispatches_per_card": {"build": 3, "qa": 3, "review": 3},
+    "dispatches_per_run": 0,
+    "host_listener_stops": 3,
+    "backend_cause_stops": 3
+  },
+
+  // Optional project-owned runtime comparison for Tester/Review. No profile
+  // runs unless this is set or the issue asks for it. Paths are repo-relative;
+  // scenarios/dependencies stay with the app. See fp-qa runtime-verification.md.
+  "runtime_verification": { "config": "docs/runtime/compare.json" },
+
+  // Controls Reviewer's adversarial mode (folded-in super-truth pattern).
+  //   "off"          — never adversarial.
+  //   "non-trivial"  — (default) activates on cards with diff ≥10 lines OR
+  //                    labels in {security, migration, payments, auth}.
+  //   "always"       — every card gets adversarial review
+  //                    (cost: 2 sub-agent dispatches per card).
+  "truth_gate": "non-trivial",
+
+  // Minimum aggregated sub-agent confidence (0-100) required to approve.
+  // Default `70`. Below threshold, Reviewer must NOT approve; card moves to
+  // Blocked with `🛡 truth-check failed (confidence X/100)`. See §7.
+  "truth_threshold": 70,
+
+  // Shell commands proving the branch still BUILDS against the base branch as it
+  // is right now. Run by the merge gate from the root of a scratch
+  // worktree that already has the current base merged in, inside the merge lock,
+  // immediately before the squash-merge. Any non-zero exit sends the card back
+  // to Build for a rebase pass; it never Blocks.
+  //
+  // Not optional in practice. GitHub's `mergeable: CLEAN` only answers "does the
+  // text conflict" — it says nothing about whether the result compiles. On
+  // 2026-08-20 two PRs read CLEAN and failed `tsc` against their own base,
+  // because a shared interface had grown after they were tested. Leave this
+  // empty and the gate still merges the base in and reports conflicts, but it
+  // says loudly that nothing proved the result builds.
+  //
+  // A fresh worktree has no node_modules, so install as part of the command.
+  // Claude plan-usage guard (workflow backend). Before each wave the
+  // orchestrator runs factory-pack-usage.sh check; if the 5-hour or weekly
+  // window is at or above this percentage, no new wave launches until it
+  // resets. Default 95. See references/run-workflow.md → wave loop step 1.
+  // Explicit `run --codex` skips this Claude-only guard.
+  "usage_pause_pct": 95,
+
+
+  // Required for Board dispatch and Board-controlled merges: at least one non-blank
+  // project-owned command. Empty/missing lists halt with verification-readiness (exit 9).
+  // NUL bytes in commands are rejected because shell extraction cannot preserve them.
+  // Include the owning project's checks; the board does not choose a universal runner.
+  "verify_commands": [
+    "cd server && npm ci --silent && npm run typecheck && npm test"
+  ],
+
+  // factory-pack. "on": the merge gate's verify and migrate commands and the base check
+  // run in macOS's sandbox, closed by default (scripts/factory-pack-contain.sh, whose header
+  // lists the bounds): a fresh home of their own per run; the operator's home closed except
+  // the checkout and the toolchain folders PATH and *_HOME / *_ROOT name, and never the
+  // sign-in, key and browser paths it lists; writes only to the checkout and the run's
+  // folder; no network, not even DNS (so no local service either, by any address), no unix socket outside
+  // the run (no Docker daemon, ssh agent, tmux), no launchd job or app launch, no terminal;
+  // secret-named variables removed (migrate commands keep all but the GitHub and model
+  // tokens). A command the sandbox stopped (the kernel's own record) halts the run (exit 9)
+  // instead of bouncing a card or calling the base red. "proxy": the same, with the network
+  // through an egress proxy of the command's own (the registries in `egress`, no DNS inside)
+  // and lane_network's rules below, for a verify that installs or starts its own servers;
+  // this machine's services stay closed ("network" is retired: config approve refuses it).
+  // "off": bare, for a board whose checks launch a browser or Electron. Not macOS:
+  // exit 9. Absent: "off" when this board's codex or copilot lanes run unsandboxed
+  // (codex.sandbox / copilot.sandbox "off"), else "on" (workflow boards included).
+  "verify_sandbox": "on",
+
+  // Optional. The network of a "proxy" command (factory_pack.lanebox.network). "window"
+  // (default): the proxy, plus outbound to this host's ephemeral range (49152-65535) but the
+  // ports a host process held at the start, so a test's own port-0 servers connect; a host
+  // listener that opens in the range while it runs stops it (exit 125, host-listener): for a Claude lane
+  // that means any new host listener (a dev server, a test run) stops every running Claude lane, so
+  // use "strict" on a machine where you work while the board runs.
+  // "strict": the proxy and lane_ports only (a port-0 test fails). Both: no listening on a
+  // port a host process held at the start or on a fixed service port (8080, 5432, ...).
+  "lane_network": "window",
+
+  // Optional. Fixed ports a "proxy" command may listen on and connect to (a Playwright
+  // webServer on 3000): 1025-49151, at most 16, outside egress.ports. Each is granted only
+  // when no host process holds it at the start, and to one command at a time.
+  "lane_ports": [],
+
+  // Optional throttle on how many cards a single wave dispatches. ABSENT OR 0
+  // MEANS UNLIMITED, which is the default and is usually what you want.
+  //
+  // It is also the GitHub-limit valve. A wave that hits the hourly GraphQL
+  // limit steps it down for the next wave — unlimited → 3 → 2 → 1, floor 1 —
+  // `factory-pack wave throttle` prints the next width; a person sets it here
+  // and runs `factory-pack config approve` (run-workflow.md → Reconcile).
+  // One 14-card wave spent the whole 5000/hr bucket in ~40 minutes (2026-10-03).
+  //
+  // Wave width is decided by the dependency graph, not by this number: the
+  // planner picks every Ready card whose `## Blocked by` issues have all closed,
+  // plus whatever is already in flight. The workflow runtime caps CONCURRENT
+  // agents at min(16, cpus-2) and queues the rest, so a 19-card wave is normal.
+  // Codex waves also cap concurrent cards at a positive max_workers; absent/0
+  // uses max(1, min(16, cpus-2)), with each card's lanes running sequentially.
+  //
+  // Set it only to deliberately throttle a machine. A fixed cap used to do the
+  // wave sizing, and it sized it badly: on a board where 23 of 32 Ready cards
+  // were waiting on an open blocker, the cap spent its slots on cards that would
+  // hit their own preflight and park.
+  "max_workers": 0,
+
+  // Max consecutive failures in the same lane on the same root-cause hash
+  // before the card auto-moves to Blocked. Default `2`. Root-cause hash
+  // defined in §7 Halt gates.
+  "rebuild_cap": 2,
+
+  // When the count of Blocked cards exceeds this percent of the initial Ready
+  // count, post a mid-run breakdown in the run report. Default `30`. Set to `0`
+  // to disable.
+  "block_rate_alert_pct": 30,
+
+  // Optional. Settings for the standalone /ui-refine-loop skill (the board never
+  // runs it). Every key is optional; refine-setup.sh detect
+  // resolves config key → auto-detection → default. Full notes and the auth
+  // script contract: skills/ui-refine-loop/references/config.md.
+  "refine": {
+    "dev_command": "npm run dev -- --port $PORT",
+    "ready_path": "/",
+    "check_commands": ["npm run typecheck", "npm run lint"],
+    "env_files": [".env.local"],
+    "auth_script": "scripts/refine-auth.mjs",
+    "states": [{ "name": "main" }],
+    "taste_file": "docs/design/taste.md",
+    // Impeccable skill folder, launcher, or scripts/ file; v4.0.x and v4.4+ both work.
+    "impeccable": ".agents/skills/impeccable",
+    // Fix rounds (default 5); a closing check follows the last.
+    "rounds": 5
+  },
+
+  // Optional. fp-collect sources for THIS project (skills/fp-collect/SKILL.md).
+  // Written by `factory-pack onboard` (collect step). IDs and hosts only: secrets
+  // live in .env — SENTRY_AUTH_TOKEN, POSTHOG_PERSONAL_API_KEY — never here.
+  "collect": {
+    // Sources `/fp-collect` runs with no argument. Any of:
+    // "sentry", "posthog", "github", "prs", "architecture", plus the `name` of
+    // any entry in `custom` below.
+    "sources": ["sentry", "posthog", "github", "prs", "architecture", "linear"],
+    // Default window in days when no --since is given. Default 14.
+    "window_days": 14,
+    "sentry": {
+      "org": "<sentry-org-slug>",
+      "project": "<sentry-project-slug>",
+      // Region host, e.g. https://us.sentry.io or https://de.sentry.io. Default https://sentry.io.
+      "host": "https://sentry.io",
+      // Filter to this environment; "" for all. Default "production".
+      "environment": "production",
+      // Drop issues under these window counts. Defaults 1 / 1.
+      "min_events": 1,
+      "min_users": 1
+    },
+    "posthog": {
+      // App host (us.posthog.com / eu.posthog.com or self-hosted), not the ingest host.
+      "host": "https://us.posthog.com",
+      "project_id": 0,
+      // Distinct people a group needs before it becomes a ticket. Default 5
+      // (signals carry their own default: survey themes need 3).
+      "min_users": 5,
+      // Optional: narrow the built-in signal table (collect_posthog.py SIGNALS):
+      // exception, rageclick, dead_click, web_vitals, survey. Absent = all.
+      "signals": ["exception", "rageclick", "dead_click", "web_vitals", "survey"],
+      // Project-defined app failure events. `fail` is a HogQL condition; omit it
+      // when every occurrence is a failure. Filed at >= min_users people, or when
+      // failing people / all people on that event >= failure_rate.
+      "failure_events": [
+        { "event": "push_completed", "fail": "properties.status = 'failed'" },
+        { "event": "payment_failed" }
+      ],
+      "failure_rate": 0.10,
+      // Optional event property holding the app version / SHA; the verifier
+      // uses it to confirm zero hits on versions after a fix.
+      "version_property": "app_version",
+      // Optional funnel steps for the drop-off REPORT (never tickets).
+      "funnel": ["$pageview", "signup_started", "setup_completed"]
+    },
+    "prs": {
+      // Cap on merged PRs read per run. Default 200.
+      "max_prs": 200
+    },
+    "architecture": {
+      // Cap on refactor findings filed per run. Default 5.
+      "max_findings": 5
+    },
+    // Extra sources added in onboard's "➕ Add another source" (v3.0.0). Each
+    // was pinged read-only before it was saved. `/fp-collect` runs them with
+    // skills/fp-collect/scripts/collect_custom.py, turns the output into
+    // candidates and sends them through the same verifier as every other source.
+    //   name     — short slug; also what `sources` lists. Fingerprint custom|<name>|<key>.
+    //   kind     — "mcp" (an MCP server Claude Code has; the agent calls its read
+    //              tool), "http" (GET returning JSON), "cli" (a read-only command
+    //              printing JSON or lines), "app" (a known app name resolved to
+    //              one of the three at setup).
+    //   target   — the MCP server name, the URL, or the command.
+    //   auth_env — optional env var holding a token (http: sent as Bearer). The
+    //              name only; the value stays in .env.
+    //   map      — optional dot-paths into each record: items (the list), id,
+    //              title, body, url, count. Absent = best guess per record.
+    "custom": [
+      { "name": "linear", "kind": "mcp", "target": "linear", "map": { "items": "issues" } },
+      { "name": "statuspage", "kind": "http", "target": "https://status.example.com/api/v2/incidents.json",
+        "map": { "items": "incidents", "id": "id", "title": "name", "url": "shortlink" } },
+      { "name": "vercel-logs", "kind": "cli", "target": "vercel logs --output json" }
+    ]
+  },
+
+  "notifications": {
+    // factory-pack sends no messages of its own: reports go to the session and to
+    // the issue/PR timeline. `channel` and `chat_id` are reserved and unused.
+    "channel": "session",
+    "chat_id": null,
+
+    // The assignee identity used as the claim mutex. Read by
+    // `factory-pack status` and `factory-pack run`. Recorded during onboard
+    // step 11 as either `factory-pack-bot[bot]` (when a GitHub App is
+    // installed on the repo) or the user's own GitHub login (solo projects).
+    // Pick during step 2 based on what the forge CLI's auth status returned.
+    "bot_identity": "auto"
+  }
+}

@@ -1,0 +1,1 @@
+../../.agents/bin/factory-pack-env-check.sh
