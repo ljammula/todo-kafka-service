@@ -12,6 +12,7 @@ linters:
     - errorlint    # errors compared or wrapped wrongly
     - unparam      # parameters that are always the same or unused
     - misspell
+    - gosec        # security: injection, weak crypto, unsafe file and network use
   settings:
     gocyclo:
       min-complexity: 15
@@ -27,4 +28,4 @@ linters:
   exclusions:
     rules:
       - path: _test\.go
-        linters: [funlen, dupl, gocognit]
+        linters: [funlen, dupl, gocognit, gosec]
