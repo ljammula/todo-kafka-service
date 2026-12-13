@@ -6,22 +6,24 @@ description: Run before claiming a ticket is complete. Do not infer success from
 # Before done
 
 1. Run `./scripts/check.sh` and read its output to the end. It must print `ALL CHECKS PASSED`.
-   If it fails, fix the cause and run it again. Do not stop on a failure you could fix.
-2. Re-read the ticket. For every acceptance criterion, name the test that proves it and confirm it ran.
-3. Self-review the diff (`git diff`) as a senior engineer would, against
-   `docs/engineering-standards.md` and the repository's design guide if it has one:
-   - Is every new function small and single-purpose? Is business logic out of the handlers?
-   - Does new I/O go through a small interface, with dependencies passed in and no new global state?
-   - Is every returned error wrapped with context? Is anything duplicated that should be shared?
-   - Are the new tests table-driven, covering success, each error path and the boundaries?
-   - Security: is every input validated before use, every query parameterised, every new endpoint
-     authorised like its neighbours, and no secret or personal data written to logs or code?
-   - Is it the simplest change that meets the ticket, touching nothing it does not need?
-   - Would a teammate understand each name and change without asking you?
-   Fix what fails before you continue; do not list it as a known issue.
+   If it fails because of your change, fix the cause and run it again. If it fails on something
+   your change did not touch (for example a vulnerability in a module you did not add or bump),
+   do not work around it: say so in the summary.
+2. Re-read the ticket. For every acceptance criterion, name the test that proves it, and confirm
+   the test would fail without your change.
+3. Self-review the diff (`git diff`) against `docs/engineering-standards.md` and the design guide,
+   for the code you added:
+   - New functions are small and do one thing; no new branches in a function already over the limit.
+   - New handlers stay thin; dependencies are passed in; no new package-level state.
+   - Every returned error is wrapped; no error discarded with `_` (except `Close` on a read).
+   - Input is validated before use, queries are parameterised, a new endpoint is authorised like
+     its neighbours, no secret or personal data reaches logs, code or client errors.
+   - Every `//nolint` or `#nosec` you added names the rule and gives a reason.
+   - Nothing beyond what the ticket needs.
+   Fix what fails before you continue.
 4. Check neighbours of what you changed: other callers of the same function or interface, the API
    spec or README for API changes, configuration or allowlists the change needs.
-5. `git status` and `git diff --stat`: only files the ticket needs changed; nothing under
-   `.github/`, `scripts/`, `backlog/`, `.golangci.yml`; no tests deleted or skipped.
-6. Write the summary file: what changed and why, criterion to test mapping, the design choices you
-   made and why, the final gate result, and anything open or uncertain.
+5. `git status` and `git diff --stat`: only files the ticket needs; nothing under the protected
+   paths listed in `AGENTS.md`; no tests deleted or skipped.
+6. Write the summary file: what changed and why, criterion to test mapping, `Assumptions`, the
+   final gate result, and anything open or uncertain.

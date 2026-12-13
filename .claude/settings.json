@@ -39,12 +39,24 @@
       "Bash(rm -rf:*)",
       "Edit(.github/**)",
       "Write(.github/**)",
+      "Edit(.claude/**)",
+      "Write(.claude/**)",
       "Edit(scripts/**)",
       "Write(scripts/**)",
       "Edit(backlog/**)",
       "Write(backlog/**)",
       "Edit(.golangci.yml)",
-      "Write(.golangci.yml)"
+      "Write(.golangci.yml)",
+      "Edit(AGENTS.md)",
+      "Write(AGENTS.md)",
+      "Edit(CLAUDE.md)",
+      "Write(CLAUDE.md)",
+      "Edit(docs/engineering-standards.md)",
+      "Write(docs/engineering-standards.md)",
+      "Edit(docs/design-guide/**)",
+      "Write(docs/design-guide/**)",
+      "Edit(Makefile)",
+      "Write(Makefile)"
     ]
   }
 }
