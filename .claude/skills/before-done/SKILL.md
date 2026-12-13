@@ -14,6 +14,9 @@ description: Run before claiming a ticket is complete. Do not infer success from
    - Does new I/O go through a small interface, with dependencies passed in and no new global state?
    - Is every returned error wrapped with context? Is anything duplicated that should be shared?
    - Are the new tests table-driven, covering success, each error path and the boundaries?
+   - Security: is every input validated before use, every query parameterised, every new endpoint
+     authorised like its neighbours, and no secret or personal data written to logs or code?
+   - Is it the simplest change that meets the ticket, touching nothing it does not need?
    - Would a teammate understand each name and change without asking you?
    Fix what fails before you continue; do not list it as a known issue.
 4. Check neighbours of what you changed: other callers of the same function or interface, the API
