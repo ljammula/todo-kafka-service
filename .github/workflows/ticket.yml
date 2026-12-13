@@ -129,6 +129,8 @@ jobs:
           GH_TOKEN: ${{ secrets.TICKET_BOT_TOKEN }}
         run: |
           sed -i -E 's/^status:[[:space:]]*ready/status: in-review/' "$TICKET"
+          # The summary becomes the PR body, not a file in the change.
+          if [ -f .ticket-summary.md ]; then mv .ticket-summary.md "$RUNNER_TEMP/summary.md"; fi
           git add -A
           git -c user.name="ticket-bot" -c user.email="ticket-bot@users.noreply.github.com" \
             commit -q -m "${TID}: ${TITLE}"
@@ -136,7 +138,7 @@ jobs:
           {
             echo "Ticket: \`${TICKET}\` · agent: ${AGENT}"
             echo
-            if [ -s .ticket-summary.md ]; then cat .ticket-summary.md; else echo "_The agent wrote no summary._"; fi
+            if [ -s "$RUNNER_TEMP/summary.md" ]; then cat "$RUNNER_TEMP/summary.md"; else echo "_The agent wrote no summary._"; fi
             echo
             echo "---"
             echo "Gate \`scripts/check.sh\` passed before this PR was opened: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
@@ -154,5 +156,5 @@ jobs:
             ${{ runner.temp }}/agent.md
             ${{ runner.temp }}/agent.log
             ${{ runner.temp }}/gate.log
-            .ticket-summary.md
+            ${{ runner.temp }}/summary.md
           if-no-files-found: ignore

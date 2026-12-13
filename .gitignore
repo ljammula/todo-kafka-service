@@ -29,3 +29,5 @@ workspace/
 .claude/factory-pack/autopilot/
 .claude/worktrees/
 .claude/settings.json.bak-*
+.ticket-summary.md
+coverage.out
