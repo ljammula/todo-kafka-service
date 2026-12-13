@@ -1,1 +1,0 @@
-../../.agents/bin/factory-pack-project-verifier.py

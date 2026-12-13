@@ -1,0 +1,158 @@
+name: Ticket to PR
+
+# One ticket in, one PR out. The runner is a fresh VM that is thrown away after the
+# job: that is the sandbox. The agent holds no GitHub credentials; only the last
+# step, after every gate passed, can push and open the PR.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ticket:
+        description: "Ticket file, e.g. backlog/T-001-due-dates-overdue-filter.md"
+        required: true
+      agent:
+        description: "Agent that works the ticket"
+        type: choice
+        options: [claude, codex]
+        default: claude
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ticket-${{ github.event.inputs.ticket }}
+  cancel-in-progress: false
+
+jobs:
+  ticket:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      TICKET: ${{ github.event.inputs.ticket }}
+      AGENT: ${{ github.event.inputs.agent || 'claude' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Check the ticket is ready
+        run: |
+          case "$TICKET" in backlog/T-*.md) ;; *) echo "::error::ticket must be backlog/T-*.md"; exit 1 ;; esac
+          test -f "$TICKET" || { echo "::error::$TICKET not found"; exit 1; }
+          grep -qE '^status:[[:space:]]*ready([[:space:]]|$)' "$TICKET" || { echo "::error::$TICKET is not status: ready"; exit 1; }
+          slug="$(basename "$TICKET" .md | tr '[:upper:]' '[:lower:]')"
+          {
+            echo "BRANCH=ticket/${slug}-${AGENT}-${GITHUB_RUN_NUMBER}"
+            echo "BASE_SHA=$(git rev-parse HEAD)"
+            echo "TID=$(sed -n 's/^id:[[:space:]]*//p' "$TICKET" | head -1 | tr -cd '[:alnum:]-')"
+            echo "TITLE=$(sed -n 's/^title:[[:space:]]*//p' "$TICKET" | head -1 | tr -d '\r')"
+          } >> "$GITHUB_ENV"
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          check-latest: true
+      - uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.14.0
+          install-only: true
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Install Claude Code
+        if: env.AGENT == 'claude'
+        run: npm install -g @anthropic-ai/claude-code
+
+      - name: Trust the checkout for Claude Code
+        if: env.AGENT == 'claude'
+        # Without this, headless Claude Code ignores .claude/settings.json allow rules
+        # and every edit is refused.
+        run: |
+          jq -n --arg p "$GITHUB_WORKSPACE" '{projects: {($p): {hasTrustDialogAccepted: true}}}' > "$HOME/.claude.json"
+
+      - name: Agent works the ticket (Claude)
+        if: env.AGENT == 'claude'
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          prompt="Work the ticket in ${TICKET}. Follow AGENTS.md. Use the tdd skill for each acceptance criterion, then the before-done skill. Do not commit or push. When done, write your summary to .ticket-summary.md in the repository root."
+          claude -p "$prompt" --max-turns 150 --disallowedTools "Bash(git commit:*)" "Bash(git push:*)" "Bash(git add:*)" "Bash(gh:*)" --output-format json > "$RUNNER_TEMP/agent.json"
+          jq -r '"turns: \(.num_turns)  cost_usd: \(.total_cost_usd)  is_error: \(.is_error)"' "$RUNNER_TEMP/agent.json"
+          jq -r '.result' "$RUNNER_TEMP/agent.json" | tail -40
+
+      - name: Agent works the ticket (Codex)
+        if: env.AGENT == 'codex'
+        env:
+          # Either a ChatGPT login (~/.codex/auth.json, uses the Codex subscription) or an API key.
+          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          npm install -g @openai/codex
+          mkdir -p "$HOME/.codex"
+          if [ -n "$CODEX_AUTH_JSON" ]; then
+            ( umask 077; printf '%s' "$CODEX_AUTH_JSON" > "$HOME/.codex/auth.json" )
+          else
+            printf '%s' "$OPENAI_API_KEY" | codex login --with-api-key
+          fi
+          unset CODEX_AUTH_JSON OPENAI_API_KEY
+          prompt="Work the ticket in ${TICKET}. Follow AGENTS.md. Read and follow .claude/skills/tdd/SKILL.md for each acceptance criterion, then .claude/skills/before-done/SKILL.md before you finish. Do not run git add, git commit or git push, and do not edit .github/, scripts/, backlog/, .claude/ or .golangci.yml. ./scripts/check.sh must pass. When done, write your summary to .ticket-summary.md in the repository root."
+          # The runner is the sandbox; Go needs to write its caches and fetch modules.
+          status=0
+          codex exec --dangerously-bypass-approvals-and-sandbox -o "$RUNNER_TEMP/agent.md" "$prompt" > "$RUNNER_TEMP/agent.log" 2>&1 || status=$?
+          rm -f "$HOME/.codex/auth.json"
+          tail -40 "$RUNNER_TEMP/agent.log"
+          exit $status
+
+      - name: Guard the diff
+        run: |
+          [ "$(git rev-parse HEAD)" = "$BASE_SHA" ] || { echo "::error::the agent made commits"; exit 1; }
+          git add -A
+          changed="$(git diff --cached --name-only)"
+          [ -n "$changed" ] || { echo "::error::the agent changed nothing"; exit 1; }
+          echo "$changed"
+          if echo "$changed" | grep -qE '^(\.github/|scripts/|backlog/|\.claude/|\.golangci\.yml$)'; then
+            echo "::error::the agent edited a protected path"; exit 1
+          fi
+          deleted="$(git diff --cached --name-only --diff-filter=D | grep '_test\.go$' || true)"
+          [ -z "$deleted" ] || { echo "::error::the agent deleted tests: $deleted"; exit 1; }
+          if git diff --cached -U0 -- '*_test.go' | grep -E '^\+.*\bt\.Skip'; then
+            echo "::error::the agent added t.Skip"; exit 1
+          fi
+
+      - name: Gate (scripts/check.sh)
+        shell: bash  # explicit bash adds pipefail, so tee cannot hide a failure
+        run: ./scripts/check.sh 2>&1 | tee "$RUNNER_TEMP/gate.log"
+
+      - name: Commit, push, open the PR
+        env:
+          GH_TOKEN: ${{ secrets.TICKET_BOT_TOKEN }}
+        run: |
+          sed -i -E 's/^status:[[:space:]]*ready/status: in-review/' "$TICKET"
+          git add -A
+          git -c user.name="ticket-bot" -c user.email="ticket-bot@users.noreply.github.com" \
+            commit -q -m "${TID}: ${TITLE}"
+          git push -q "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/${BRANCH}"
+          {
+            echo "Ticket: \`${TICKET}\` · agent: ${AGENT}"
+            echo
+            if [ -s .ticket-summary.md ]; then cat .ticket-summary.md; else echo "_The agent wrote no summary._"; fi
+            echo
+            echo "---"
+            echo "Gate \`scripts/check.sh\` passed before this PR was opened: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          } > "$RUNNER_TEMP/body.md"
+          gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" \
+            --title "${TID}: ${TITLE}" --body-file "$RUNNER_TEMP/body.md"
+
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ticket-logs
+          path: |
+            ${{ runner.temp }}/agent.json
+            ${{ runner.temp }}/agent.md
+            ${{ runner.temp }}/agent.log
+            ${{ runner.temp }}/gate.log
+            .ticket-summary.md
+          if-no-files-found: ignore

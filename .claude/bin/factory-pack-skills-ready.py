@@ -1,1 +1,0 @@
-../../.agents/bin/factory-pack-skills-ready.py
