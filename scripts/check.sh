@@ -37,7 +37,7 @@ awk -v t="$total" -v m="$COVERAGE_MIN" 'BEGIN { exit !(t >= m) }' \
   || { echo "coverage ${total}% is below ${COVERAGE_MIN}%"; exit 1; }
 
 step "govulncheck"
-go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...   # pinned: bump on purpose, not by surprise
 
 step "integration tests against Postgres, Kafka and Redis (make verify, needs Docker)"
 if [ "${SKIP_INTEGRATION:-0}" = 1 ]; then
