@@ -31,15 +31,21 @@ From `README.md` and the `Makefile`:
 - Integration tests carry the `integration` build tag and run with `-p 1`:
   packages share one `todos` table.
 - `docs/design-guide/go-service.md` is the team design guide: the decisions
-  a spec must state and the rules a plan must follow.
+  a spec must state and the rules every change follows.
+
+## Engineering standards
+
+Every change meets `docs/design-guide/go-service.md` (this team's rules, which win) and
+`docs/engineering-standards.md`. A change that works but breaks them is not done.
 
 ## How to work a ticket
 
 Tickets are markdown files in `backlog/`.
 
-1. Read the ticket file and this file. Find the code the ticket touches before writing anything.
+1. Read the ticket file, this file, the design guide and the engineering standards. Find the code
+   the ticket touches, and the patterns around it, before writing anything.
 2. Use the `tdd` skill: write a failing test for each acceptance criterion, see it fail, then make it pass.
-3. Use the `before-done` skill before you stop.
+3. Use the `before-done` skill before you stop. It includes a self-review against the standards.
 4. Never edit `.github/`, `scripts/check.sh`, `.golangci.yml`, `complexity_test.go` or `backlog/`
    files, never lower the coverage threshold, never skip, delete or weaken an existing test. If the
    ticket seems to need one of these, stop and say so in your summary instead.
