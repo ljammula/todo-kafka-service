@@ -36,9 +36,10 @@ From `README.md` and the `Makefile`:
 <!-- ticket-to-pr:begin (kit-owned; install.sh --update replaces this block) -->
 ## The gate
 
-`./scripts/check.sh` runs tidy, gofmt, vet, golangci-lint (only issues new since `main`), build,
-`go test -race`, govulncheck, and the integration tests if the repo has them. It must pass before
-you finish.
+`./scripts/check.sh` runs the repo's checks: lint (only issues new since `main` where the linter
+allows), formatting, types, build, tests and a dependency audit. It must pass before you finish.
+It uses no secrets: mock external services in unit tests. Tests that need real API keys live in
+`scripts/check-live.sh`, and the owner runs them after reviewing the PR.
 
 ## Engineering standards
 
@@ -48,8 +49,9 @@ one (the guide wins where they differ). A change that works but breaks them is n
 ## Protected files
 
 Never edit, add or delete anything under these paths. The workflow refuses a change that does:
-`.github/`, `.claude/`, `scripts/`, `backlog/`, `.golangci.yml`, `AGENTS.md`, `CLAUDE.md`,
-`docs/engineering-standards.md`, `docs/design-guide/`, `Makefile`.
+`.github/`, `.claude/`, `.ticket-to-pr/`, `scripts/`, `backlog/`, `AGENTS.md`, `CLAUDE.md`,
+`docs/engineering-standards.md`, `docs/design-guide/`, `Makefile`, and lint settings in any folder:
+`.golangci.yml`, `ruff.toml`, `.ruff.toml`, `mypy.ini`, `.eslintrc*`, `eslint.config.*`.
 
 ## How to work a ticket
 
@@ -62,10 +64,10 @@ Tickets are markdown files in `backlog/`.
 4. If the ticket can be read more than one way, take the narrowest reading that meets every
    criterion and list it under `Assumptions` in your summary. Stop without code only when two
    criteria contradict each other or the ticket needs a protected file; explain why in the summary.
-5. Never skip, delete or weaken an existing test. If govulncheck fails on a module your change did
-   not add or bump, do not upgrade it: say so in the summary.
-6. Working a ticket from the Ticket to PR workflow: do not commit, push or open a PR; the workflow
-   does that after the gate passes. Asked on a PR (`@claude`): commit and push your fix to that PR's
+5. Never skip, delete or weaken an existing test. If the dependency audit fails on a package your
+   change did not add or bump, do not upgrade it: say so in the summary.
+6. Working a ticket from the Ticket to PR workflow or the local runner: do not commit, push or open
+   a PR; the runner does that after the gate passes. Asked on a PR (`@claude`): commit and push your fix to that PR's
    branch once `./scripts/check.sh` passes.
 7. Finish by writing the summary file named in your instructions: what changed, which test covers
    each acceptance criterion, `Assumptions`, and anything left open.
