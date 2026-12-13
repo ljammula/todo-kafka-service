@@ -1,3 +1,30 @@
 version: "2"
+# The gate runs this on new code only (--new-from-merge-base), so existing code is not affected.
 linters:
   default: standard
+  enable:
+    - gocyclo      # complexity per function
+    - gocognit     # how hard a function is to follow
+    - nestif       # deeply nested ifs
+    - funlen       # function size
+    - dupl         # copy-pasted blocks
+    - gocritic     # common design and style mistakes
+    - errorlint    # errors compared or wrapped wrongly
+    - unparam      # parameters that are always the same or unused
+    - misspell
+  settings:
+    gocyclo:
+      min-complexity: 15
+    gocognit:
+      min-complexity: 20
+    nestif:
+      min-complexity: 5
+    funlen:
+      lines: 80
+      statements: 50
+    dupl:
+      threshold: 120
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters: [funlen, dupl, gocognit]
