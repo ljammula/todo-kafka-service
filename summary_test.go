@@ -5,10 +5,10 @@ import "testing"
 func TestSummarizeAndPercentDone(t *testing.T) {
 	todo := func(done bool) Todo { return Todo{ID: "x", Title: "t", Done: done} }
 	cases := []struct {
-		name       string
-		todos      []Todo
-		want       Summary
-		wantPct    int
+		name    string
+		todos   []Todo
+		want    Summary
+		wantPct int
 	}{
 		{
 			name:    "empty",
