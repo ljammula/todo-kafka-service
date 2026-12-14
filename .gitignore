@@ -31,3 +31,6 @@ workspace/
 .claude/settings.json.bak-*
 .ticket-summary.md
 coverage.out
+.ticket-gate.log
+.ticket.md
+backlog/plans/
