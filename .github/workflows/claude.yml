@@ -18,5 +18,5 @@ jobs:
       issues: write
       id-token: write
       actions: read
-    uses: ljammula/ticket-to-pr/.github/workflows/fix.yml@v1
+    uses: ljammula/ticket-to-pr/.github/workflows/fix.yml@v2
     secrets: inherit
