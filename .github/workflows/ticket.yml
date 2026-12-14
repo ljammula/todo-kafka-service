@@ -11,7 +11,7 @@ on:
       agent:
         description: "Agent that works the ticket"
         type: choice
-        options: [claude, codex]
+        options: [claude, codex, copilot]
         default: claude
 
 permissions:
@@ -19,7 +19,7 @@ permissions:
 
 jobs:
   ticket:
-    uses: ljammula/ticket-to-pr/.github/workflows/ticket.yml@v1
+    uses: ljammula/ticket-to-pr/.github/workflows/ticket.yml@v2
     with:
       ticket: ${{ inputs.ticket }}
       agent: ${{ inputs.agent }}
