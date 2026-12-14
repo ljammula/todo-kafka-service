@@ -13,6 +13,10 @@ on:
         type: choice
         options: [claude, codex, copilot]
         default: claude
+      model:
+        description: "Model, e.g. sonnet or gpt-5.6-luna (empty = the agent's default)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -23,4 +27,5 @@ jobs:
     with:
       ticket: ${{ inputs.ticket }}
       agent: ${{ inputs.agent }}
+      model: ${{ inputs.model }}
     secrets: inherit
