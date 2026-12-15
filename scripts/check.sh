@@ -46,9 +46,13 @@ case "$vst" in
   *) echo "govulncheck could not run (exit $vst)"; exit "$vst" ;;
 esac
 
-step "integration tests against Postgres, Kafka and Redis (make verify, needs Docker)"
+step "integration tests against Postgres, Kafka and Redis (the box's services, else make verify with Docker)"
 if [ "${SKIP_INTEGRATION:-0}" = 1 ]; then
   echo "skipped: SKIP_INTEGRATION=1"
+elif command -v getent >/dev/null && getent hosts kafka >/dev/null 2>&1; then
+  # In the ticket-to-pr local runner's box: no Docker; the runner started the services from
+  # .ticket-to-pr/compose.yml and they answer by name.
+  make verify-integration PG_ADDR=postgres:5432 KAFKA_BROKERS=kafka:9092 REDIS_ADDR=redis:6379
 else
   make verify
 fi
