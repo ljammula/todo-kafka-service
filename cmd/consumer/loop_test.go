@@ -1,0 +1,226 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"testing"
+	"time"
+
+	"github.com/segmentio/kafka-go"
+
+	"todo-service/event"
+)
+
+// fakeWorld is a message source and todo store that record every call in
+// one ordered log, so tests can assert what happened in what order.
+type fakeWorld struct {
+	queue     []kafka.Message
+	failures  map[string]int // todo ID -> remaining save failures
+	log       []string
+	commits   []string
+	onFail    func()
+	commitErr error
+}
+
+func (w *fakeWorld) FetchMessage(context.Context) (kafka.Message, error) {
+	if len(w.queue) == 0 {
+		return kafka.Message{}, io.EOF
+	}
+	m := w.queue[0]
+	w.queue = w.queue[1:]
+	w.log = append(w.log, "fetch "+string(m.Key))
+	return m, nil
+}
+
+func (w *fakeWorld) CommitMessages(_ context.Context, msgs ...kafka.Message) error {
+	for _, m := range msgs {
+		w.log = append(w.log, "commit "+string(m.Key))
+		w.commits = append(w.commits, string(m.Key))
+	}
+	return w.commitErr
+}
+
+func (w *fakeWorld) AddWithID(id, _ string, _ time.Time) error {
+	w.log = append(w.log, "store "+id)
+	if w.failures[id] > 0 {
+		w.failures[id]--
+		if w.onFail != nil {
+			w.onFail()
+		}
+		return errors.New("postgres down")
+	}
+	return nil
+}
+
+func todoMsg(t *testing.T, id string) kafka.Message {
+	t.Helper()
+	v, err := json.Marshal(event.TodoCreated{ID: id, Title: "t " + id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return kafka.Message{Key: []byte(id), Value: v}
+}
+
+func newConsumer(w *fakeWorld, invalidations *int) *consumer {
+	return &consumer{
+		src:   w,
+		store: w,
+		invalidate: func(context.Context) error {
+			if invalidations != nil {
+				*invalidations++
+			}
+			return nil
+		},
+		base: time.Microsecond,
+		max:  time.Millisecond,
+	}
+}
+
+// runToEOF runs c until the fake source's queue is empty.
+func runToEOF(t *testing.T, c *consumer) {
+	t.Helper()
+	if err := c.Run(context.Background()); !errors.Is(err, io.EOF) {
+		t.Fatalf("Run err = %v, want io.EOF from the empty source", err)
+	}
+}
+
+func TestRunFailedSaveBlocksLaterMessages(t *testing.T) {
+	w := &fakeWorld{failures: map[string]int{"A": 2}}
+	w.queue = []kafka.Message{todoMsg(t, "A"), todoMsg(t, "B")}
+
+	err := newConsumer(w, nil).Run(context.Background())
+	if !errors.Is(err, io.EOF) {
+		t.Fatalf("Run err = %v, want io.EOF from the empty source", err)
+	}
+	want := []string{
+		"fetch A", "store A", "store A", "store A", "commit A",
+		"fetch B", "store B", "commit B",
+	}
+	if fmt.Sprint(w.log) != fmt.Sprint(want) {
+		t.Fatalf("log = %v\nwant  %v", w.log, want)
+	}
+}
+
+func TestRunSaveCallsAfterNFailures(t *testing.T) {
+	for _, n := range []int{0, 1, 3} {
+		t.Run(fmt.Sprintf("failures=%d", n), func(t *testing.T) {
+			w := &fakeWorld{failures: map[string]int{"A": n}}
+			w.queue = []kafka.Message{todoMsg(t, "A")}
+
+			runToEOF(t, newConsumer(w, nil))
+
+			stores := 0
+			for _, e := range w.log {
+				if e == "store A" {
+					stores++
+				}
+			}
+			if stores != n+1 {
+				t.Errorf("store calls = %d, want %d", stores, n+1)
+			}
+			if len(w.commits) != 1 {
+				t.Errorf("commits = %v, want exactly one", w.commits)
+			}
+		})
+	}
+}
+
+func TestRunCancelledDuringBackoff(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w := &fakeWorld{failures: map[string]int{"A": 1}, onFail: cancel}
+	w.queue = []kafka.Message{todoMsg(t, "A")}
+	c := newConsumer(w, nil)
+	c.base, c.max = time.Hour, time.Hour
+
+	err := c.Run(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run err = %v, want context.Canceled", err)
+	}
+	if len(w.commits) != 0 {
+		t.Errorf("commits = %v, want none", w.commits)
+	}
+}
+
+func TestRunSkipsMalformedMessage(t *testing.T) {
+	w := &fakeWorld{}
+	w.queue = []kafka.Message{{Key: []byte("bad"), Value: []byte("{not json")}, todoMsg(t, "A")}
+
+	runToEOF(t, newConsumer(w, nil))
+
+	if fmt.Sprint(w.commits) != "[bad A]" {
+		t.Errorf("commits = %v, want [bad A]", w.commits)
+	}
+	for _, e := range w.log {
+		if e == "store " {
+			t.Errorf("store called for malformed message: %v", w.log)
+		}
+	}
+}
+
+func TestRunInvalidatesOnceAfterSave(t *testing.T) {
+	w := &fakeWorld{failures: map[string]int{"A": 2}}
+	w.queue = []kafka.Message{todoMsg(t, "A")}
+	n := 0
+
+	runToEOF(t, newConsumer(w, &n))
+
+	if n != 1 {
+		t.Errorf("invalidate calls = %d, want 1", n)
+	}
+}
+
+func TestRunContinuesAfterInvalidateAndCommitErrors(t *testing.T) {
+	w := &fakeWorld{commitErr: errors.New("commit failed")}
+	w.queue = []kafka.Message{todoMsg(t, "A"), todoMsg(t, "B")}
+	c := newConsumer(w, nil)
+	c.invalidate = func(context.Context) error { return errors.New("redis down") }
+
+	runToEOF(t, c)
+
+	if fmt.Sprint(w.commits) != "[A B]" {
+		t.Errorf("commits = %v, want [A B]", w.commits)
+	}
+}
+
+type failingSource struct{ err error }
+
+func (f failingSource) FetchMessage(context.Context) (kafka.Message, error) {
+	return kafka.Message{}, f.err
+}
+func (f failingSource) CommitMessages(context.Context, ...kafka.Message) error { return nil }
+
+func TestRunFetchErrorIsWrapped(t *testing.T) {
+	boom := errors.New("broker gone")
+	c := &consumer{src: failingSource{boom}}
+
+	if err := c.Run(context.Background()); !errors.Is(err, boom) {
+		t.Fatalf("Run err = %v, want it to wrap %v", err, boom)
+	}
+}
+
+func TestBackoffDelay(t *testing.T) {
+	base, max := 500*time.Millisecond, 10*time.Second
+	cases := []struct {
+		attempt int
+		want    time.Duration
+	}{
+		{0, 500 * time.Millisecond},
+		{1, time.Second},
+		{2, 2 * time.Second},
+		{4, 8 * time.Second},
+		{5, max},
+		{6, max},
+		{1000, max},
+	}
+	for _, tc := range cases {
+		t.Run(fmt.Sprint(tc.attempt), func(t *testing.T) {
+			if got := backoffDelay(tc.attempt, base, max); got != tc.want {
+				t.Errorf("backoffDelay(%d) = %v, want %v", tc.attempt, got, tc.want)
+			}
+		})
+	}
+}

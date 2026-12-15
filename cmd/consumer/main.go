@@ -7,10 +7,10 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"log"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/segmentio/kafka-go"
 
@@ -59,45 +59,16 @@ func main() {
 
 	log.Printf("todo-consumer: reading topic %q from %v, writing to postgres", topic, brokers)
 
-	ctx := context.Background()
-	for {
-		msg, err := reader.FetchMessage(ctx)
-		if err != nil {
-			log.Fatalf("fetch message: %v", err)
-		}
-
-		var evt event.TodoCreated
-		if err := json.Unmarshal(msg.Value, &evt); err != nil {
-			// A malformed message can never become well-formed by
-			// redelivery -- commit past it rather than retrying forever.
-			log.Printf("skip malformed message at offset %d: %v", msg.Offset, err)
-			if err := reader.CommitMessages(ctx, msg); err != nil {
-				log.Printf("commit malformed message at offset %d: %v", msg.Offset, err)
-			}
-			continue
-		}
-
-		if err := store.AddWithID(evt.ID, evt.Title, evt.CreatedAt); err != nil {
-			// Leave the offset uncommitted: this message (and everything
-			// after it, for this partition) is redelivered on restart.
-			// Safe because AddWithID is idempotent (ON CONFLICT DO
-			// NOTHING) -- see pgstore.Store.AddWithID's own comment.
-			log.Printf("persist todo %s: %v -- offset not committed, will retry", evt.ID, err)
-			continue
-		}
-
-		// Logged, not retried: the row is already durable, and the
-		// cache's own TTL bounds how long GET /todos/durable can miss it.
-		if err := cache.InvalidateDurableList(ctx, rdb); err != nil {
-			log.Printf("invalidate durable list cache after todo %s: %v", evt.ID, err)
-		}
-
-		if err := reader.CommitMessages(ctx, msg); err != nil {
-			log.Printf("commit offset for todo %s: %v", evt.ID, err)
-			continue
-		}
-		log.Printf("persisted todo %s (%q)", evt.ID, evt.Title)
+	c := &consumer{
+		src:   reader,
+		store: store,
+		invalidate: func(ctx context.Context) error {
+			return cache.InvalidateDurableList(ctx, rdb)
+		},
+		base: 500 * time.Millisecond,
+		max:  10 * time.Second,
 	}
+	log.Fatalf("consumer: %v", c.Run(context.Background()))
 }
 
 func getenv(key, def string) string {
