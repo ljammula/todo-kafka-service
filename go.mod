@@ -1,6 +1,6 @@
 module todo-service
 
-go 1.27.5
+go 1.27.3
 
 require (
 	github.com/golang-migrate/migrate/v4 v4.20.1
