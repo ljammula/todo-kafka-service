@@ -285,7 +285,10 @@ func handleTodos(w http.ResponseWriter, r *http.Request) {
 			Title   string
 			DueDate inputDate `json:"due_date"`
 		}
-		if !decodeBody(w, r, &body) || titleInvalid(body.Title) {
+		if !decodeBody(w, r, &body) {
+			return
+		}
+		if titleInvalid(body.Title) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -371,7 +374,10 @@ func handleTodos(w http.ResponseWriter, r *http.Request) {
 			Done    bool      `json:"done"`
 			DueDate inputDate `json:"due_date"`
 		}
-		if !decodeBody(w, r, &body) || titleInvalid(body.Title) {
+		if !decodeBody(w, r, &body) {
+			return
+		}
+		if titleInvalid(body.Title) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -390,7 +396,6 @@ func handleTodos(w http.ResponseWriter, r *http.Request) {
 		}
 		var body todoPatch
 		if !decodeBody(w, r, &body) {
-			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
 		if body.empty() {
