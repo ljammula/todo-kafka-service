@@ -990,3 +990,69 @@ func TestListAfterAdd(t *testing.T) {
 		t.Fatalf("expected 2, got %d", len(todos))
 	}
 }
+
+// TestBodyAndTitleLimits covers the 1 MiB body cap (413) and the 500-rune
+// title cap (400) on POST, PUT and PATCH: rejected requests publish nothing
+// and leave the stored todo unchanged; requests at the limit are accepted.
+func TestBodyAndTitleLimits(t *testing.T) {
+	previousPublisher := publisher
+	defer func() { publisher = previousPublisher }()
+
+	titleJSON := func(title string) string {
+		b, err := json.Marshal(map[string]string{"title": title})
+		if err != nil {
+			t.Fatalf("marshal request: %v", err)
+		}
+		return string(b)
+	}
+	// padded is a valid JSON object of exactly size bytes.
+	padded := func(size int) string {
+		base := `{"title":"x"}`
+		return base + strings.Repeat(" ", size-len(base))
+	}
+	seed := Todo{ID: "seed", Title: "before"}
+	ok := map[string]int{http.MethodPost: http.StatusCreated, http.MethodPut: http.StatusOK, http.MethodPatch: http.StatusOK}
+
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch} {
+		path := "/seed"
+		if method == http.MethodPost {
+			path = ""
+		}
+		for _, tc := range []struct {
+			name string
+			body string
+			want int
+		}{
+			{"body over 1 MiB", padded(maxBodyBytes + 1), http.StatusRequestEntityTooLarge},
+			{"body of exactly 1 MiB", padded(maxBodyBytes), ok[method]},
+			{"title of 500 runes", titleJSON(strings.Repeat("a", 500)), ok[method]},
+			{"title of 501 runes", titleJSON(strings.Repeat("a", 501)), http.StatusBadRequest},
+			{"title of 500 multi-byte runes", titleJSON(strings.Repeat("é", 500)), ok[method]},
+			{"title of 501 multi-byte runes", titleJSON(strings.Repeat("é", 501)), http.StatusBadRequest},
+		} {
+			t.Run(method+" "+tc.name, func(t *testing.T) {
+				resetStore()
+				store.todos = []Todo{seed}
+				recorder := &recordingPublisher{}
+				publisher = recorder
+
+				w := handler(path, method, tc.body)
+				if w.Code != tc.want {
+					t.Fatalf("status = %d, want %d", w.Code, tc.want)
+				}
+				if tc.want < 400 {
+					return
+				}
+				if w.Body.Len() != 0 {
+					t.Fatalf("body = %q, want empty", w.Body.String())
+				}
+				if len(recorder.events) != 0 {
+					t.Fatalf("publisher called %d times", len(recorder.events))
+				}
+				if got := store.List(); len(got) != 1 || got[0] != seed {
+					t.Fatalf("store = %+v, want only the unchanged seed", got)
+				}
+			})
+		}
+	}
+}
