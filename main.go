@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"todo-service/cache"
 	"todo-service/event"
@@ -181,6 +183,32 @@ func titleIsWhitespaceOnly(title string) bool {
 	return strings.TrimSpace(title) == ""
 }
 
+const (
+	maxBodyBytes  = 1 << 20
+	maxTitleRunes = 500
+)
+
+// titleInvalid reports a title that is blank or longer than maxTitleRunes.
+func titleInvalid(title string) bool {
+	return titleIsWhitespaceOnly(title) || utf8.RuneCountInString(title) > maxTitleRunes
+}
+
+// decodeBody reads at most maxBodyBytes of r.Body and decodes it as JSON
+// into dst. On failure it writes 413 (too large) or 400 (malformed) and
+// returns false, so the caller only has to return.
+func decodeBody(w http.ResponseWriter, r *http.Request, dst any) bool {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	if err != nil {
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		return false
+	}
+	if json.Unmarshal(raw, dst) != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
 // DurableLister is the seam between handleTodosDurable and the real
 // pgstore.Store, so main_test.go's unit tests never need a live Postgres
 // -- the same injectable-dependency shape publisher uses in
@@ -257,7 +285,7 @@ func handleTodos(w http.ResponseWriter, r *http.Request) {
 			Title   string
 			DueDate inputDate `json:"due_date"`
 		}
-		if json.NewDecoder(r.Body).Decode(&body) != nil || titleIsWhitespaceOnly(body.Title) {
+		if !decodeBody(w, r, &body) || titleInvalid(body.Title) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -343,7 +371,7 @@ func handleTodos(w http.ResponseWriter, r *http.Request) {
 			Done    bool      `json:"done"`
 			DueDate inputDate `json:"due_date"`
 		}
-		if json.NewDecoder(r.Body).Decode(&body) != nil || titleIsWhitespaceOnly(body.Title) {
+		if !decodeBody(w, r, &body) || titleInvalid(body.Title) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -361,7 +389,7 @@ func handleTodos(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var body todoPatch
-		if json.NewDecoder(r.Body).Decode(&body) != nil {
+		if !decodeBody(w, r, &body) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -369,7 +397,7 @@ func handleTodos(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if body.Title != nil && titleIsWhitespaceOnly(*body.Title) {
+		if body.Title != nil && titleInvalid(*body.Title) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
