@@ -2,7 +2,7 @@
 id: T-002
 title: The consumer must not move past a message it failed to save
 type: bug
-status: ready
+status: in-review
 ---
 
 ## Context

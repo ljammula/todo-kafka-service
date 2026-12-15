@@ -26,7 +26,7 @@ consumer (`cmd/consumer`).
 +------------------------ consumer (cmd/consumer) ------------|------+
 |  5. fetch message  <----------------------------------------+      |
 |  6. INSERT (event's created_at) ON CONFLICT (id) DO NOTHING        |
-|       fails -> offset not committed, redelivered later             |
+|       fails -> same message retried (capped backoff), none after |
 |  7. Redis DEL todos:durable:list   (failure only logged)           |
 |  8. commit offset                                                  |
 +--------------------------------------------------------------------+
