@@ -48,3 +48,23 @@ func TestListCacheUnresponsiveRedisFallsThroughFast(t *testing.T) {
 		t.Fatalf("List took %v with an unresponsive Redis, want about %v", elapsed, redisCallTimeout)
 	}
 }
+
+func TestHasCreatedAt(t *testing.T) {
+	set := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name  string
+		todos []pgstore.Todo
+		want  bool
+	}{
+		{"empty list", nil, true},
+		{"all set", []pgstore.Todo{{ID: "a", CreatedAt: set}, {ID: "b", CreatedAt: set}}, true},
+		{"one zero", []pgstore.Todo{{ID: "a", CreatedAt: set}, {ID: "b"}}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := hasCreatedAt(tt.todos); got != tt.want {
+				t.Fatalf("hasCreatedAt = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

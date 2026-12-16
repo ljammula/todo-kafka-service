@@ -9,8 +9,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"todo-service/event"
 	"todo-service/pgstore"
@@ -1126,5 +1128,52 @@ func TestTodosDurableLimitStoreError(t *testing.T) {
 	w := serveDurableRequest("/todos/durable?limit=1", fakeDurable{err: errors.New("boom")})
 	if w.Code != http.StatusInternalServerError {
 		t.Fatalf("expected 500, got %d", w.Code)
+	}
+}
+
+// TestTodosDurableRawKeys asserts the wire keys, not a decode back into the
+// struct, so a renamed or untagged field fails here.
+func TestTodosDurableRawKeys(t *testing.T) {
+	created := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	tests := []struct {
+		name  string
+		query string
+	}{
+		{"plain", ""},
+		{"done filter", "?done=true"},
+		{"limit", "?limit=1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resetStore()
+			prev := durableStore
+			durableStore = fakeDurable{todos: []pgstore.Todo{{ID: "1", Title: "a", Done: true, CreatedAt: created}}}
+			defer func() { durableStore = prev }()
+
+			w := httptest.NewRecorder()
+			handleTodosDurable(w, httptest.NewRequest(http.MethodGet, "/todos/durable"+tt.query, nil))
+			if w.Code != 200 {
+				t.Fatalf("expected 200, got %d", w.Code)
+			}
+			var rows []map[string]json.RawMessage
+			if err := json.Unmarshal(w.Body.Bytes(), &rows); err != nil || len(rows) != 1 {
+				t.Fatalf("decode %q: %v", w.Body.String(), err)
+			}
+			keys := make([]string, 0, len(rows[0]))
+			for k := range rows[0] {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			if want := []string{"created_at", "done", "id", "title"}; !reflect.DeepEqual(keys, want) {
+				t.Fatalf("keys = %v, want %v", keys, want)
+			}
+			var ts string
+			if err := json.Unmarshal(rows[0]["created_at"], &ts); err != nil {
+				t.Fatalf("created_at is not a string: %v", err)
+			}
+			if _, err := time.Parse(time.RFC3339, ts); err != nil {
+				t.Fatalf("created_at %q is not RFC 3339: %v", ts, err)
+			}
+		})
 	}
 }
