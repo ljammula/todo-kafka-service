@@ -21,14 +21,14 @@ type fakeIdempotency struct {
 	claimErr error
 }
 
-func (f *fakeIdempotency) Claim(_ context.Context, key, title string) (*idempotencyRecord, error) {
+func (f *fakeIdempotency) Claim(_ context.Context, key string, rec idempotencyRecord) (*idempotencyRecord, error) {
 	if f.claimErr != nil {
 		return nil, f.claimErr
 	}
 	if rec, ok := f.records[key]; ok {
 		return &rec, nil
 	}
-	f.records[key] = idempotencyRecord{Title: title}
+	f.records[key] = rec
 	return nil, nil
 }
 
@@ -128,6 +128,57 @@ func TestIdempotentPostKeyReusedForDifferentTitle(t *testing.T) {
 	}
 	if len(pub.published) != 1 {
 		t.Fatalf("expected no second event, got %d events", len(pub.published))
+	}
+}
+
+func TestIdempotentPostKeyReuseComparesDueDate(t *testing.T) {
+	const (
+		jan   = `{"title":"a","due_date":"2026-01-01"}`
+		feb   = `{"title":"a","due_date":"2026-02-02"}`
+		undue = `{"title":"a"}`
+	)
+	tests := []struct {
+		name         string
+		first        string
+		pending      *idempotencyRecord // set instead of posting first
+		second       string
+		wantCode     int
+		wantReplayed bool
+		wantEvents   int
+	}{
+		{name: "different due date", first: jan, second: feb, wantCode: 422, wantEvents: 1},
+		{name: "same due date replays", first: jan, second: jan, wantCode: 201, wantReplayed: true, wantEvents: 1},
+		{name: "no due date on both replays", first: undue, second: undue, wantCode: 201, wantReplayed: true, wantEvents: 1},
+		{name: "due date dropped", first: jan, second: undue, wantCode: 422, wantEvents: 1},
+		{name: "due date added", first: undue, second: jan, wantCode: 422, wantEvents: 1},
+		{name: "in flight with different due date", pending: &idempotencyRecord{Title: "a", DueDate: "2026-01-01"}, second: feb, wantCode: 422},
+		{
+			name:         "record stored before due date was recorded",
+			pending:      &idempotencyRecord{Title: "a", Todo: &Todo{ID: "x", Title: "a", DueDate: "2026-01-01"}},
+			second:       jan,
+			wantCode:     201,
+			wantReplayed: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fake, pub := withIdempotencyFakes(t)
+			if tt.pending != nil {
+				fake.records["k1"] = *tt.pending
+			} else {
+				postWithKey("k1", tt.first)
+			}
+			w := postWithKey("k1", tt.second)
+			if w.Code != tt.wantCode {
+				t.Fatalf("status = %d, want %d", w.Code, tt.wantCode)
+			}
+			if got := w.Header().Get("Idempotent-Replayed") == "true"; got != tt.wantReplayed {
+				t.Fatalf("replayed = %v, want %v", got, tt.wantReplayed)
+			}
+			if len(pub.published) != tt.wantEvents {
+				t.Fatalf("events = %d, want %d", len(pub.published), tt.wantEvents)
+			}
+		})
 	}
 }
 
