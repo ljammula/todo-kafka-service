@@ -201,11 +201,10 @@ func TestDurableStatsHTTPThroughListCache(t *testing.T) {
 	}
 
 	lister := cache.NewListCache(rdb, ds, time.Minute)
-	old := durableStore
-	durableStore = lister
-	t.Cleanup(func() { durableStore = old })
+	s := newTestServer()
+	s.durable = lister
 	mux := http.NewServeMux()
-	registerRoutes(mux)
+	s.registerRoutes(mux)
 
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/todos/durable/stats", nil))
@@ -275,14 +274,13 @@ func TestDurableEndpointFiltering(t *testing.T) {
 	}
 	t.Cleanup(func() { ds.Delete(openID); ds.Delete(doneID) })
 
-	prev := durableStore
-	durableStore = cache.NewListCache(rdb, ds, time.Minute)
-	t.Cleanup(func() { durableStore = prev })
+	s := newTestServer()
+	s.durable = cache.NewListCache(rdb, ds, time.Minute)
 
 	request := func(target string) []pgstore.Todo {
 		req := httptest.NewRequest(http.MethodGet, target, nil)
 		w := httptest.NewRecorder()
-		handleTodosDurable(w, req)
+		s.handleTodosDurable(w, req)
 		if w.Code != http.StatusOK {
 			t.Fatalf("GET %s: status %d body %q", target, w.Code, w.Body.String())
 		}

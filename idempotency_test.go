@@ -60,35 +60,33 @@ func (p *countingPublisher) Publish(_ context.Context, evt event.TodoCreated) er
 	return nil
 }
 
-func withIdempotencyFakes(t *testing.T) (*fakeIdempotency, *countingPublisher) {
+func withIdempotencyFakes(t *testing.T) (*server, *fakeIdempotency, *countingPublisher) {
 	t.Helper()
-	resetStore()
-	store, pub := &fakeIdempotency{records: map[string]idempotencyRecord{}}, &countingPublisher{}
-	prevStore, prevPub := idempotency, publisher
-	idempotency, publisher = store, pub
-	t.Cleanup(func() { idempotency, publisher = prevStore, prevPub })
-	return store, pub
+	fake, pub := &fakeIdempotency{records: map[string]idempotencyRecord{}}, &countingPublisher{}
+	s := newTestServer()
+	s.idempotency, s.publisher = fake, pub
+	return s, fake, pub
 }
 
-func postWithKey(key, body string) *httptest.ResponseRecorder {
+func postWithKey(s *server, key, body string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(http.MethodPost, "/todos", bytes.NewBufferString(body))
 	req.Header.Set("Idempotency-Key", key)
 	w := httptest.NewRecorder()
-	handleTodos(w, req)
+	s.handleTodos(w, req)
 	return w
 }
 
 func TestIdempotentPostReplaysWithoutRepublishing(t *testing.T) {
-	_, pub := withIdempotencyFakes(t)
+	s, _, pub := withIdempotencyFakes(t)
 
-	first := postWithKey("k1", `{"title":"buy milk"}`)
+	first := postWithKey(s, "k1", `{"title":"buy milk"}`)
 	if first.Code != http.StatusCreated {
 		t.Fatalf("first POST expected 201, got %d", first.Code)
 	}
 	var created Todo
 	json.NewDecoder(first.Body).Decode(&created)
 
-	retry := postWithKey("k1", `{"title":"buy milk"}`)
+	retry := postWithKey(s, "k1", `{"title":"buy milk"}`)
 	if retry.Code != http.StatusCreated {
 		t.Fatalf("retry expected 201, got %d", retry.Code)
 	}
@@ -103,26 +101,26 @@ func TestIdempotentPostReplaysWithoutRepublishing(t *testing.T) {
 	if len(pub.published) != 1 {
 		t.Fatalf("expected exactly 1 todo.created event, got %d", len(pub.published))
 	}
-	if len(store.List()) != 1 {
-		t.Fatalf("expected 1 todo in the store, got %d", len(store.List()))
+	if len(s.todos.List()) != 1 {
+		t.Fatalf("expected 1 todo in the store, got %d", len(s.todos.List()))
 	}
 }
 
 func TestIdempotentPostDistinctKeysCreateDistinctTodos(t *testing.T) {
-	_, pub := withIdempotencyFakes(t)
+	s, _, pub := withIdempotencyFakes(t)
 
-	postWithKey("k1", `{"title":"same"}`)
-	postWithKey("k2", `{"title":"same"}`)
+	postWithKey(s, "k1", `{"title":"same"}`)
+	postWithKey(s, "k2", `{"title":"same"}`)
 	if len(pub.published) != 2 {
 		t.Fatalf("expected 2 events for 2 keys, got %d", len(pub.published))
 	}
 }
 
 func TestIdempotentPostKeyReusedForDifferentTitle(t *testing.T) {
-	_, pub := withIdempotencyFakes(t)
+	s, _, pub := withIdempotencyFakes(t)
 
-	postWithKey("k1", `{"title":"first"}`)
-	w := postWithKey("k1", `{"title":"second"}`)
+	postWithKey(s, "k1", `{"title":"first"}`)
+	w := postWithKey(s, "k1", `{"title":"second"}`)
 	if w.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("expected 422, got %d", w.Code)
 	}
@@ -162,13 +160,13 @@ func TestIdempotentPostKeyReuseComparesDueDate(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			fake, pub := withIdempotencyFakes(t)
+			s, fake, pub := withIdempotencyFakes(t)
 			if tt.pending != nil {
 				fake.records["k1"] = *tt.pending
 			} else {
-				postWithKey("k1", tt.first)
+				postWithKey(s, "k1", tt.first)
 			}
-			w := postWithKey("k1", tt.second)
+			w := postWithKey(s, "k1", tt.second)
 			if w.Code != tt.wantCode {
 				t.Fatalf("status = %d, want %d", w.Code, tt.wantCode)
 			}
@@ -183,10 +181,10 @@ func TestIdempotentPostKeyReuseComparesDueDate(t *testing.T) {
 }
 
 func TestIdempotentPostWhileFirstRequestInFlight(t *testing.T) {
-	fake, pub := withIdempotencyFakes(t)
+	s, fake, pub := withIdempotencyFakes(t)
 	fake.records["k1"] = idempotencyRecord{Title: "buy milk"} // claimed, not completed
 
-	w := postWithKey("k1", `{"title":"buy milk"}`)
+	w := postWithKey(s, "k1", `{"title":"buy milk"}`)
 	if w.Code != http.StatusConflict {
 		t.Fatalf("expected 409, got %d", w.Code)
 	}
@@ -196,10 +194,10 @@ func TestIdempotentPostWhileFirstRequestInFlight(t *testing.T) {
 }
 
 func TestIdempotentPostPublishFailureReleasesKey(t *testing.T) {
-	fake, pub := withIdempotencyFakes(t)
+	s, fake, pub := withIdempotencyFakes(t)
 	pub.err = errors.New("broker down")
 
-	w := postWithKey("k1", `{"title":"buy milk"}`)
+	w := postWithKey(s, "k1", `{"title":"buy milk"}`)
 	if w.Code != http.StatusBadGateway {
 		t.Fatalf("expected 502, got %d", w.Code)
 	}
@@ -208,7 +206,7 @@ func TestIdempotentPostPublishFailureReleasesKey(t *testing.T) {
 	}
 
 	pub.err = nil
-	retry := postWithKey("k1", `{"title":"buy milk"}`)
+	retry := postWithKey(s, "k1", `{"title":"buy milk"}`)
 	if retry.Code != http.StatusCreated || retry.Header().Get("Idempotent-Replayed") != "" {
 		t.Fatalf("retry after a failed publish should create fresh: code %d, replayed %q", retry.Code, retry.Header().Get("Idempotent-Replayed"))
 	}
@@ -218,10 +216,10 @@ func TestIdempotentPostPublishFailureReleasesKey(t *testing.T) {
 }
 
 func TestIdempotentPostStoreUnavailable(t *testing.T) {
-	fake, pub := withIdempotencyFakes(t)
+	s, fake, pub := withIdempotencyFakes(t)
 	fake.claimErr = errors.New("redis down")
 
-	w := postWithKey("k1", `{"title":"buy milk"}`)
+	w := postWithKey(s, "k1", `{"title":"buy milk"}`)
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503, got %d", w.Code)
 	}
@@ -231,9 +229,9 @@ func TestIdempotentPostStoreUnavailable(t *testing.T) {
 }
 
 func TestIdempotentPostKeyTooLong(t *testing.T) {
-	_, pub := withIdempotencyFakes(t)
+	s, _, pub := withIdempotencyFakes(t)
 
-	w := postWithKey(strings.Repeat("k", maxIdempotencyKeyLen+1), `{"title":"buy milk"}`)
+	w := postWithKey(s, strings.Repeat("k", maxIdempotencyKeyLen+1), `{"title":"buy milk"}`)
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400, got %d", w.Code)
 	}
@@ -246,9 +244,9 @@ func TestIdempotentPostKeyTooLong(t *testing.T) {
 // which the consumer stores as created_at -- without it the consumer falls
 // back to its insert time and a backlog reorders the durable list.
 func TestPostStampsCreatedAt(t *testing.T) {
-	_, pub := withIdempotencyFakes(t)
+	s, _, pub := withIdempotencyFakes(t)
 	before := time.Now()
-	handler("", "POST", `{"title":"buy milk"}`)
+	handler(s, "", "POST", `{"title":"buy milk"}`)
 	after := time.Now()
 
 	if len(pub.published) != 1 {
@@ -280,15 +278,15 @@ func (p *cancelAwarePublisher) Publish(ctx context.Context, evt event.TodoCreate
 // already gone must not cancel the publish, or the handler would release
 // the key for an event the broker may already hold.
 func TestIdempotentPostPublishOutlivesClientDisconnect(t *testing.T) {
-	fake, _ := withIdempotencyFakes(t)
+	s, fake, _ := withIdempotencyFakes(t)
 	pub := &cancelAwarePublisher{}
-	publisher = pub
+	s.publisher = pub
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
 	req := httptest.NewRequest(http.MethodPost, "/todos", bytes.NewBufferString(`{"title":"buy milk"}`)).WithContext(ctx)
 	req.Header.Set("Idempotency-Key", "k1")
-	handleTodos(httptest.NewRecorder(), req)
+	s.handleTodos(httptest.NewRecorder(), req)
 
 	if len(pub.published) != 1 {
 		t.Fatalf("expected the publish to go through, got %d events", len(pub.published))
@@ -299,10 +297,10 @@ func TestIdempotentPostPublishOutlivesClientDisconnect(t *testing.T) {
 }
 
 func TestPostWithoutKeyNeverTouchesIdempotencyStore(t *testing.T) {
-	fake, _ := withIdempotencyFakes(t)
+	s, fake, _ := withIdempotencyFakes(t)
 	fake.claimErr = errors.New("must not be called")
 
-	w := handler("", "POST", `{"title":"buy milk"}`)
+	w := handler(s, "", "POST", `{"title":"buy milk"}`)
 	if w.Code != http.StatusCreated {
 		t.Fatalf("expected 201, got %d", w.Code)
 	}
@@ -312,13 +310,13 @@ func TestPostWithoutKeyNeverTouchesIdempotencyStore(t *testing.T) {
 // cancelled by the time the todo is recorded under its key. The record must
 // still be written, or a later retry would publish a duplicate.
 func TestIdempotentPostCompletesAfterClientDisconnect(t *testing.T) {
-	fake, _ := withIdempotencyFakes(t)
+	s, fake, _ := withIdempotencyFakes(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
 	req := httptest.NewRequest(http.MethodPost, "/todos", bytes.NewBufferString(`{"title":"buy milk"}`)).WithContext(ctx)
 	req.Header.Set("Idempotency-Key", "k1")
-	handleTodos(httptest.NewRecorder(), req)
+	s.handleTodos(httptest.NewRecorder(), req)
 
 	if rec, ok := fake.records["k1"]; !ok || rec.Todo == nil {
 		t.Fatalf("key should hold the completed todo, got %+v (present=%v)", rec, ok)

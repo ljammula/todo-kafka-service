@@ -36,5 +36,5 @@ separate service package.
 
 ## Known deviations
 
-- `handleTodos` has 36 decision points, over the team limit; listed in `complexity_test.go` as an exception that may shrink but not grow.
+- No function is over the team limit of 25 decision points; `knownOver` in `complexity_test.go` is empty.
 - Handlers make their store and cache calls directly; the guide's service type applies only to new logic that combines more than one call.

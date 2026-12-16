@@ -18,15 +18,17 @@ import (
 	"todo-service/pgstore"
 )
 
-func handler(path string, method string, body string) *httptest.ResponseRecorder {
+func handler(s *server, path string, method string, body string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(method, "/todos"+path, bytes.NewBufferString(body))
 	w := httptest.NewRecorder()
-	handleTodos(w, req)
+	s.handleTodos(w, req)
 	return w
 }
 
-func resetStore() {
-	store = NewStore()
+// newTestServer is a server with an empty todo store, a no-op publisher and
+// no idempotency or durable store; tests set the fields they exercise.
+func newTestServer() *server {
+	return &server{todos: NewStore(), publisher: noopPublisher{}}
 }
 
 func TestHealthz(t *testing.T) {
@@ -72,8 +74,9 @@ func TestHealthz(t *testing.T) {
 }
 
 func TestHealthzRoute(t *testing.T) {
+	s := newTestServer()
 	mux := http.NewServeMux()
-	registerRoutes(mux)
+	s.registerRoutes(mux)
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 	if w.Code != http.StatusOK {
@@ -98,8 +101,8 @@ func (p *recordingPublisher) Publish(_ context.Context, evt event.TodoCreated) e
 }
 
 func TestListEmpty(t *testing.T) {
-	resetStore()
-	w := handler("", "GET", "")
+	s := newTestServer()
+	w := handler(s, "", "GET", "")
 	if w.Code != 200 {
 		t.Fatalf("expected 200, got %d", w.Code)
 	}
@@ -138,15 +141,15 @@ func TestListDoneFilter(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			resetStore()
+			s := newTestServer()
 			todos := initial
 			if tt.todos != nil {
 				todos = tt.todos
 			}
-			store.todos = append([]Todo(nil), todos...)
-			before := store.List()
+			s.todos.todos = append([]Todo(nil), todos...)
+			before := s.todos.List()
 			w := httptest.NewRecorder()
-			handleTodos(w, httptest.NewRequest(http.MethodGet, "/todos"+tt.query, nil))
+			s.handleTodos(w, httptest.NewRequest(http.MethodGet, "/todos"+tt.query, nil))
 			if w.Code != tt.wantStatus {
 				t.Fatalf("expected status %d, got %d", tt.wantStatus, w.Code)
 			}
@@ -154,7 +157,7 @@ func TestListDoneFilter(t *testing.T) {
 				if w.Body.Len() != 0 {
 					t.Fatalf("expected empty response body, got %q", w.Body.String())
 				}
-				if got := store.List(); !reflect.DeepEqual(got, before) {
+				if got := s.todos.List(); !reflect.DeepEqual(got, before) {
 					t.Fatalf("store changed: got %+v, want %+v", got, before)
 				}
 				return
@@ -174,10 +177,10 @@ func TestListDoneFilter(t *testing.T) {
 		})
 	}
 
-	resetStore()
-	store.todos = []Todo{{ID: "only", Done: false}}
+	s := newTestServer()
+	s.todos.todos = []Todo{{ID: "only", Done: false}}
 	w := httptest.NewRecorder()
-	handleTodos(w, httptest.NewRequest(http.MethodGet, "/todos?done=true", nil))
+	s.handleTodos(w, httptest.NewRequest(http.MethodGet, "/todos?done=true", nil))
 	if got := strings.TrimSpace(w.Body.String()); got != "[]" {
 		t.Fatalf("no-match response = %q, want []", got)
 	}
@@ -187,10 +190,10 @@ func TestDoneFilterDoesNotAffectItemLookup(t *testing.T) {
 	initial := Todo{ID: "wanted", Title: "keep me", Done: true}
 	for _, query := range []string{"", "?done=true", "?done=false", "?done=invalid", "?done=true&done=false"} {
 		t.Run(query, func(t *testing.T) {
-			resetStore()
-			store.todos = []Todo{initial}
+			s := newTestServer()
+			s.todos.todos = []Todo{initial}
 			w := httptest.NewRecorder()
-			handleTodos(w, httptest.NewRequest(http.MethodGet, "/todos/wanted"+query, nil))
+			s.handleTodos(w, httptest.NewRequest(http.MethodGet, "/todos/wanted"+query, nil))
 			if w.Code != http.StatusOK {
 				t.Fatalf("expected 200, got %d", w.Code)
 			}
@@ -229,13 +232,13 @@ func TestListLimit(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			resetStore()
+			s := newTestServer()
 			if tt.name != "empty store" {
-				store.todos = []Todo{{ID: "one"}, {ID: "two"}, {ID: "three"}}
+				s.todos.todos = []Todo{{ID: "one"}, {ID: "two"}, {ID: "three"}}
 			}
 			w := httptest.NewRecorder()
 			r := httptest.NewRequest(http.MethodGet, "/todos"+tt.query, nil)
-			handleTodos(w, r)
+			s.handleTodos(w, r)
 			if w.Code != tt.wantStatus {
 				t.Fatalf("expected status %d, got %d", tt.wantStatus, w.Code)
 			}
@@ -265,11 +268,11 @@ func TestListLimitDoesNotAffectItemLookup(t *testing.T) {
 	tests := []string{"0", "not-a-number"}
 	for _, limit := range tests {
 		t.Run(limit, func(t *testing.T) {
-			resetStore()
-			store.todos = []Todo{{ID: "wanted", Title: "keep me"}}
+			s := newTestServer()
+			s.todos.todos = []Todo{{ID: "wanted", Title: "keep me"}}
 			w := httptest.NewRecorder()
 			r := httptest.NewRequest(http.MethodGet, "/todos/wanted?limit="+limit, nil)
-			handleTodos(w, r)
+			s.handleTodos(w, r)
 			if w.Code != http.StatusOK {
 				t.Fatalf("expected 200, got %d", w.Code)
 			}
@@ -285,8 +288,8 @@ func TestListLimitDoesNotAffectItemLookup(t *testing.T) {
 }
 
 func TestAddAndGet(t *testing.T) {
-	resetStore()
-	w := handler("", "POST", `{"title":"buy milk"}`)
+	s := newTestServer()
+	w := handler(s, "", "POST", `{"title":"buy milk"}`)
 	if w.Code != 201 {
 		t.Fatalf("POST expected 201, got %d", w.Code)
 	}
@@ -299,7 +302,7 @@ func TestAddAndGet(t *testing.T) {
 		t.Fatal("missing id")
 	}
 
-	w2 := handler("/"+todo.ID, "GET", "")
+	w2 := handler(s, "/"+todo.ID, "GET", "")
 	if w2.Code != 200 {
 		t.Fatalf("GET expected 200, got %d", w2.Code)
 	}
@@ -371,10 +374,10 @@ func TestUpdate(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			resetStore()
-			store.todos = []Todo{tt.initial}
+			s := newTestServer()
+			s.todos.todos = []Todo{tt.initial}
 
-			w := handler("/"+tt.initial.ID, tt.method, tt.body)
+			w := handler(s, "/"+tt.initial.ID, tt.method, tt.body)
 			if w.Code != tt.wantStatus {
 				t.Fatalf("expected status %d, got %d", tt.wantStatus, w.Code)
 			}
@@ -391,7 +394,7 @@ func TestUpdate(t *testing.T) {
 				}
 			}
 
-			got, ok := store.Get(tt.initial.ID)
+			got, ok := s.todos.Get(tt.initial.ID)
 			if !ok {
 				t.Fatal("todo was removed")
 			}
@@ -403,29 +406,28 @@ func TestUpdate(t *testing.T) {
 }
 
 func TestWhitespaceOnlyPostRejectedBeforePublishOrStore(t *testing.T) {
-	previousPublisher := publisher
-	defer func() { publisher = previousPublisher }()
+	s := newTestServer()
 
-	empty := handler("", http.MethodPost, `{"title":""}`)
+	empty := handler(s, "", http.MethodPost, `{"title":""}`)
 	if empty.Code != http.StatusBadRequest || empty.Body.Len() != 0 {
 		t.Fatalf("empty title: got status %d and body %q", empty.Code, empty.Body.String())
 	}
 	for _, title := range []string{"   ", "\t"} {
 		t.Run(fmt.Sprintf("%q", title), func(t *testing.T) {
-			resetStore()
+			s := newTestServer()
 			recorder := &recordingPublisher{}
-			publisher = recorder
+			s.publisher = recorder
 			requestBody, err := json.Marshal(struct {
 				Title string `json:"title"`
 			}{Title: title})
 			if err != nil {
 				t.Fatalf("marshal request: %v", err)
 			}
-			w := handler("", http.MethodPost, string(requestBody))
+			w := handler(s, "", http.MethodPost, string(requestBody))
 			if w.Code != http.StatusBadRequest || w.Body.String() != empty.Body.String() {
 				t.Fatalf("got status %d and body %q, want 400 and empty body", w.Code, w.Body.String())
 			}
-			if len(store.List()) != 0 {
+			if len(s.todos.List()) != 0 {
 				t.Fatal("whitespace-only POST created a todo")
 			}
 			if len(recorder.events) != 0 {
@@ -436,13 +438,11 @@ func TestWhitespaceOnlyPostRejectedBeforePublishOrStore(t *testing.T) {
 }
 
 func TestPostPreservesSurroundingWhitespace(t *testing.T) {
-	previousPublisher := publisher
-	defer func() { publisher = previousPublisher }()
-	resetStore()
+	s := newTestServer()
 	recorder := &recordingPublisher{}
-	publisher = recorder
+	s.publisher = recorder
 	const title = "  visible\t"
-	w := handler("", http.MethodPost, `{"title":"  visible\t"}`)
+	w := handler(s, "", http.MethodPost, `{"title":"  visible\t"}`)
 	if w.Code != http.StatusCreated {
 		t.Fatalf("expected 201, got %d", w.Code)
 	}
@@ -450,8 +450,8 @@ func TestPostPreservesSurroundingWhitespace(t *testing.T) {
 	if err := json.NewDecoder(w.Body).Decode(&got); err != nil {
 		t.Fatal(err)
 	}
-	if got.Title != title || store.List()[0].Title != title {
-		t.Fatalf("title was not preserved: response %q, store %q", got.Title, store.List()[0].Title)
+	if got.Title != title || s.todos.List()[0].Title != title {
+		t.Fatalf("title was not preserved: response %q, store %q", got.Title, s.todos.List()[0].Title)
 	}
 	if len(recorder.events) != 1 || recorder.events[0].Title != title {
 		t.Fatalf("published events = %+v, want title %q", recorder.events, title)
@@ -471,13 +471,13 @@ func TestWhitespaceOnlyPutAndPatchDoNotMutate(t *testing.T) {
 		{"PATCH tab", http.MethodPatch, `{"title":"\t","done":false}`, Todo{ID: "patch-tab", Title: "before", Done: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			resetStore()
-			store.todos = []Todo{tc.initial}
-			w := handler("/"+tc.initial.ID, tc.method, tc.body)
+			s := newTestServer()
+			s.todos.todos = []Todo{tc.initial}
+			w := handler(s, "/"+tc.initial.ID, tc.method, tc.body)
 			if w.Code != http.StatusBadRequest || w.Body.Len() != 0 {
 				t.Fatalf("got status %d and body %q, want 400 and empty body", w.Code, w.Body.String())
 			}
-			got, _ := store.Get(tc.initial.ID)
+			got, _ := s.todos.Get(tc.initial.ID)
 			if got != tc.initial {
 				t.Fatalf("stored todo = %+v, want unchanged %+v", got, tc.initial)
 			}
@@ -486,10 +486,10 @@ func TestWhitespaceOnlyPutAndPatchDoNotMutate(t *testing.T) {
 }
 
 func TestPutAndPatchPreserveSurroundingWhitespace(t *testing.T) {
-	resetStore()
-	store.todos = []Todo{{ID: "put-visible", Title: "old"}, {ID: "patch-visible", Title: "old", Done: true}}
+	s := newTestServer()
+	s.todos.todos = []Todo{{ID: "put-visible", Title: "old"}, {ID: "patch-visible", Title: "old", Done: true}}
 
-	put := handler("/put-visible", http.MethodPut, `{"title":"  put visible  ","done":true}`)
+	put := handler(s, "/put-visible", http.MethodPut, `{"title":"  put visible  ","done":true}`)
 	if put.Code != http.StatusOK {
 		t.Fatalf("PUT expected 200, got %d", put.Code)
 	}
@@ -497,11 +497,11 @@ func TestPutAndPatchPreserveSurroundingWhitespace(t *testing.T) {
 	if err := json.NewDecoder(put.Body).Decode(&putTodo); err != nil {
 		t.Fatal(err)
 	}
-	if putTodo.Title != "  put visible  " || store.todos[0].Title != "  put visible  " {
-		t.Fatalf("PUT title was trimmed: response %q, store %q", putTodo.Title, store.todos[0].Title)
+	if putTodo.Title != "  put visible  " || s.todos.todos[0].Title != "  put visible  " {
+		t.Fatalf("PUT title was trimmed: response %q, store %q", putTodo.Title, s.todos.todos[0].Title)
 	}
 
-	patch := handler("/patch-visible", http.MethodPatch, `{"title":"\tpatch visible  ","done":false}`)
+	patch := handler(s, "/patch-visible", http.MethodPatch, `{"title":"\tpatch visible  ","done":false}`)
 	if patch.Code != http.StatusOK {
 		t.Fatalf("PATCH expected 200, got %d", patch.Code)
 	}
@@ -509,51 +509,51 @@ func TestPutAndPatchPreserveSurroundingWhitespace(t *testing.T) {
 	if err := json.NewDecoder(patch.Body).Decode(&patchTodo); err != nil {
 		t.Fatal(err)
 	}
-	if patchTodo.Title != "\tpatch visible  " || store.todos[1].Title != "\tpatch visible  " || store.todos[1].Done {
-		t.Fatalf("PATCH changed title or done unexpectedly: response %+v, store %+v", patchTodo, store.todos[1])
+	if patchTodo.Title != "\tpatch visible  " || s.todos.todos[1].Title != "\tpatch visible  " || s.todos.todos[1].Done {
+		t.Fatalf("PATCH changed title or done unexpectedly: response %+v, store %+v", patchTodo, s.todos.todos[1])
 	}
 }
 
 func TestDelete(t *testing.T) {
-	resetStore()
-	w := handler("", "POST", `{"title":"gone"}`)
+	s := newTestServer()
+	w := handler(s, "", "POST", `{"title":"gone"}`)
 	var todo Todo
 	json.NewDecoder(w.Body).Decode(&todo)
 
-	w2 := handler("/"+todo.ID, "DELETE", "")
+	w2 := handler(s, "/"+todo.ID, "DELETE", "")
 	if w2.Code != 204 {
 		t.Fatalf("DELETE expected 204, got %d", w2.Code)
 	}
 
-	w3 := handler("/"+todo.ID, "GET", "")
+	w3 := handler(s, "/"+todo.ID, "GET", "")
 	if w3.Code != 404 {
 		t.Fatalf("GET after delete expected 404, got %d", w3.Code)
 	}
 }
 
 func TestNotFound(t *testing.T) {
-	resetStore()
-	w := handler("/999", "GET", "")
+	s := newTestServer()
+	w := handler(s, "/999", "GET", "")
 	if w.Code != 404 {
 		t.Fatalf("expected 404, got %d", w.Code)
 	}
 }
 
 func TestBadPost(t *testing.T) {
-	resetStore()
-	w := handler("", "POST", `{"title":""}`)
+	s := newTestServer()
+	w := handler(s, "", "POST", `{"title":""}`)
 	if w.Code != 400 {
 		t.Fatalf("expected 400, got %d", w.Code)
 	}
 }
 
 func TestPatchTitleOnly(t *testing.T) {
-	resetStore()
-	w := handler("", "POST", `{"title":"old"}`)
+	s := newTestServer()
+	w := handler(s, "", "POST", `{"title":"old"}`)
 	var todo Todo
 	json.NewDecoder(w.Body).Decode(&todo)
 
-	w2 := handler("/"+todo.ID, "PATCH", `{"title":"new title"}`)
+	w2 := handler(s, "/"+todo.ID, "PATCH", `{"title":"new title"}`)
 	if w2.Code != 200 {
 		t.Fatalf("PATCH expected 200, got %d", w2.Code)
 	}
@@ -566,7 +566,7 @@ func TestPatchTitleOnly(t *testing.T) {
 		t.Fatal("done should have stayed false")
 	}
 
-	w3 := handler("/"+todo.ID, "PATCH", `{"done":true}`)
+	w3 := handler(s, "/"+todo.ID, "PATCH", `{"done":true}`)
 	if w3.Code != 200 {
 		t.Fatalf("PATCH expected 200, got %d", w3.Code)
 	}
@@ -581,25 +581,25 @@ func TestPatchTitleOnly(t *testing.T) {
 }
 
 func TestPatchNonexistent(t *testing.T) {
-	resetStore()
-	w := handler("/999", "PATCH", `{"title":"x"}`)
+	s := newTestServer()
+	w := handler(s, "/999", "PATCH", `{"title":"x"}`)
 	if w.Code != 404 {
 		t.Fatalf("expected 404, got %d", w.Code)
 	}
 }
 
 func TestPatchEmptyBody(t *testing.T) {
-	resetStore()
-	w := handler("", "POST", `{"title":"old"}`)
+	s := newTestServer()
+	w := handler(s, "", "POST", `{"title":"old"}`)
 	var todo Todo
 	json.NewDecoder(w.Body).Decode(&todo)
 
-	w2 := handler("/"+todo.ID, "PATCH", `{}`)
+	w2 := handler(s, "/"+todo.ID, "PATCH", `{}`)
 	if w2.Code != 400 {
 		t.Fatalf("PATCH {} expected 400, got %d", w2.Code)
 	}
 
-	w3 := handler("", "PATCH", `{"title":"x"}`)
+	w3 := handler(s, "", "PATCH", `{"title":"x"}`)
 	if w3.Code != 400 {
 		t.Fatalf("PATCH empty path expected 400, got %d", w3.Code)
 	}
@@ -622,21 +622,20 @@ func (f *countingDurable) List() ([]pgstore.Todo, error) {
 	return nil, nil
 }
 
-func durableRequest(method, target string) *httptest.ResponseRecorder {
+func durableRequest(s *server, method, target string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(method, target, nil)
 	w := httptest.NewRecorder()
-	handleTodosDurable(w, req)
+	s.handleTodosDurable(w, req)
 	return w
 }
 
 func TestTodosDurableFilters(t *testing.T) {
-	prev := durableStore
-	durableStore = fakeDurable{todos: []pgstore.Todo{
+	s := newTestServer()
+	s.durable = fakeDurable{todos: []pgstore.Todo{
 		{ID: "first", Title: "open", Done: false},
 		{ID: "second", Title: "closed", Done: true},
 		{ID: "third", Title: "also closed", Done: true},
 	}}
-	defer func() { durableStore = prev }()
 
 	for _, test := range []struct {
 		query string
@@ -646,7 +645,7 @@ func TestTodosDurableFilters(t *testing.T) {
 		{"?done=true", []string{"second", "third"}},
 		{"?done=false", []string{"first"}},
 	} {
-		w := durableRequest(http.MethodGet, "/todos/durable"+test.query)
+		w := durableRequest(s, http.MethodGet, "/todos/durable"+test.query)
 		if w.Code != http.StatusOK {
 			t.Fatalf("%s: expected 200, got %d", test.query, w.Code)
 		}
@@ -666,11 +665,10 @@ func TestTodosDurableFilters(t *testing.T) {
 }
 
 func TestTodosDurableEmptyFilterIsArray(t *testing.T) {
-	prev := durableStore
-	durableStore = fakeDurable{todos: []pgstore.Todo{{ID: "open"}}}
-	defer func() { durableStore = prev }()
+	s := newTestServer()
+	s.durable = fakeDurable{todos: []pgstore.Todo{{ID: "open"}}}
 
-	w := durableRequest(http.MethodGet, "/todos/durable?done=true")
+	w := durableRequest(s, http.MethodGet, "/todos/durable?done=true")
 	if w.Code != http.StatusOK || w.Body.String() != "[]\n" {
 		t.Fatalf("expected empty JSON array, got status %d body %q", w.Code, w.Body.String())
 	}
@@ -679,10 +677,9 @@ func TestTodosDurableEmptyFilterIsArray(t *testing.T) {
 func TestTodosDurableRejectsInvalidDoneWithoutReading(t *testing.T) {
 	for _, query := range []string{"?done=", "?done=TRUE", "?done=1", "?done=bogus"} {
 		lister := &countingDurable{}
-		prev := durableStore
-		durableStore = lister
-		w := durableRequest(http.MethodGet, "/todos/durable"+query)
-		durableStore = prev
+		s := newTestServer()
+		s.durable = lister
+		w := durableRequest(s, http.MethodGet, "/todos/durable"+query)
 		if w.Code != http.StatusBadRequest {
 			t.Errorf("%s: expected 400, got %d", query, w.Code)
 		}
@@ -696,14 +693,12 @@ func TestTodosDurableRejectsInvalidDoneWithoutReading(t *testing.T) {
 }
 
 func TestTodosDurableList(t *testing.T) {
-	resetStore()
-	prev := durableStore
-	durableStore = fakeDurable{todos: []pgstore.Todo{{ID: "1", Title: "a"}, {ID: "2", Title: "b", Done: true}}}
-	defer func() { durableStore = prev }()
+	s := newTestServer()
+	s.durable = fakeDurable{todos: []pgstore.Todo{{ID: "1", Title: "a"}, {ID: "2", Title: "b", Done: true}}}
 
 	req := httptest.NewRequest(http.MethodGet, "/todos/durable", nil)
 	w := httptest.NewRecorder()
-	handleTodosDurable(w, req)
+	s.handleTodosDurable(w, req)
 	if w.Code != 200 {
 		t.Fatalf("expected 200, got %d", w.Code)
 	}
@@ -717,39 +712,36 @@ func TestTodosDurableList(t *testing.T) {
 }
 
 func TestTodosDurableNilStore(t *testing.T) {
-	prev := durableStore
-	durableStore = nil
-	defer func() { durableStore = prev }()
+	s := newTestServer()
+	s.durable = nil
 
 	req := httptest.NewRequest(http.MethodGet, "/todos/durable", nil)
 	w := httptest.NewRecorder()
-	handleTodosDurable(w, req)
+	s.handleTodosDurable(w, req)
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503, got %d", w.Code)
 	}
 }
 
 func TestTodosDurableListError(t *testing.T) {
-	prev := durableStore
-	durableStore = fakeDurable{err: errors.New("boom")}
-	defer func() { durableStore = prev }()
+	s := newTestServer()
+	s.durable = fakeDurable{err: errors.New("boom")}
 
 	req := httptest.NewRequest(http.MethodGet, "/todos/durable", nil)
 	w := httptest.NewRecorder()
-	handleTodosDurable(w, req)
+	s.handleTodosDurable(w, req)
 	if w.Code != http.StatusInternalServerError {
 		t.Fatalf("expected 500, got %d", w.Code)
 	}
 }
 
 func TestTodosDurableMethodNotAllowed(t *testing.T) {
-	prev := durableStore
-	durableStore = nil
-	defer func() { durableStore = prev }()
+	s := newTestServer()
+	s.durable = nil
 
 	req := httptest.NewRequest(http.MethodPost, "/todos/durable", nil)
 	w := httptest.NewRecorder()
-	handleTodosDurable(w, req)
+	s.handleTodosDurable(w, req)
 	if w.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("expected 405, got %d", w.Code)
 	}
@@ -766,9 +758,7 @@ func (f countingStatsDurable) List() ([]pgstore.Todo, error) {
 }
 
 func TestTodosDurableStats(t *testing.T) {
-	prev := durableStore
-	defer func() { durableStore = prev }()
-
+	s := newTestServer()
 	tests := []struct {
 		name  string
 		todos []pgstore.Todo
@@ -780,9 +770,9 @@ func TestTodosDurableStats(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			durableStore = fakeDurable{todos: tt.todos}
+			s.durable = fakeDurable{todos: tt.todos}
 			w := httptest.NewRecorder()
-			handleTodosDurableStats(w, httptest.NewRequest(http.MethodGet, "/todos/durable/stats", nil))
+			s.handleTodosDurableStats(w, httptest.NewRequest(http.MethodGet, "/todos/durable/stats", nil))
 			if w.Code != http.StatusOK {
 				t.Fatalf("expected 200, got %d", w.Code)
 			}
@@ -798,9 +788,7 @@ func TestTodosDurableStats(t *testing.T) {
 }
 
 func TestTodosDurableStatsFailures(t *testing.T) {
-	prev := durableStore
-	defer func() { durableStore = prev }()
-
+	s := newTestServer()
 	for _, tc := range []struct {
 		name string
 		fake DurableLister
@@ -810,9 +798,9 @@ func TestTodosDurableStatsFailures(t *testing.T) {
 		{"backend error", fakeDurable{err: errors.New("boom")}, http.StatusInternalServerError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			durableStore = tc.fake
+			s.durable = tc.fake
 			w := httptest.NewRecorder()
-			handleTodosDurableStats(w, httptest.NewRequest(http.MethodGet, "/todos/durable/stats", nil))
+			s.handleTodosDurableStats(w, httptest.NewRequest(http.MethodGet, "/todos/durable/stats", nil))
 			if w.Code != tc.want {
 				t.Fatalf("expected %d, got %d", tc.want, w.Code)
 			}
@@ -821,12 +809,11 @@ func TestTodosDurableStatsFailures(t *testing.T) {
 }
 
 func TestTodosDurableStatsMethodRejectedBeforeRead(t *testing.T) {
-	prev := durableStore
-	defer func() { durableStore = prev }()
+	s := newTestServer()
 	calls := 0
-	durableStore = countingStatsDurable{calls: &calls}
+	s.durable = countingStatsDurable{calls: &calls}
 	w := httptest.NewRecorder()
-	handleTodosDurableStats(w, httptest.NewRequest(http.MethodPost, "/todos/durable/stats", nil))
+	s.handleTodosDurableStats(w, httptest.NewRequest(http.MethodPost, "/todos/durable/stats", nil))
 	if w.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("expected 405, got %d", w.Code)
 	}
@@ -836,11 +823,10 @@ func TestTodosDurableStatsMethodRejectedBeforeRead(t *testing.T) {
 }
 
 func TestDurableRoutes(t *testing.T) {
-	prev := durableStore
-	defer func() { durableStore = prev }()
-	durableStore = fakeDurable{todos: []pgstore.Todo{{ID: "1"}}}
+	s := newTestServer()
+	s.durable = fakeDurable{todos: []pgstore.Todo{{ID: "1"}}}
 	mux := http.NewServeMux()
-	registerRoutes(mux)
+	s.registerRoutes(mux)
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/todos/durable", nil))
 	var todos []pgstore.Todo
@@ -881,11 +867,9 @@ func assertTodoSummary(t *testing.T, w *httptest.ResponseRecorder, total, done, 
 }
 
 func TestTodosSummaryRoute(t *testing.T) {
-	defer resetStore()
-	previousDurableStore := durableStore
-	defer func() { durableStore = previousDurableStore }()
+	s := newTestServer()
 	calls := 0
-	durableStore = countingStatsDurable{
+	s.durable = countingStatsDurable{
 		todos: []pgstore.Todo{{Done: true}, {Done: true}, {Done: true}},
 		calls: &calls,
 	}
@@ -912,15 +896,15 @@ func TestTodosSummaryRoute(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			resetStore()
+			s := newTestServer()
 			for _, todo := range tt.todos {
-				store.AddWithID(todo.ID, todo.Title)
+				s.todos.AddWithID(todo.ID, todo.Title)
 				if todo.Done {
-					store.Update(todo.ID, todo.Title, true)
+					s.todos.Update(todo.ID, todo.Title, true)
 				}
 			}
 			mux := http.NewServeMux()
-			registerRoutes(mux)
+			s.registerRoutes(mux)
 			w := httptest.NewRecorder()
 			mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/todos/summary", nil))
 			assertTodoSummary(t, w, tt.total, tt.done, tt.open)
@@ -932,10 +916,9 @@ func TestTodosSummaryRoute(t *testing.T) {
 }
 
 func TestTodosSummaryTracksLocalMutations(t *testing.T) {
-	resetStore()
-	defer resetStore()
+	s := newTestServer()
 	mux := http.NewServeMux()
-	registerRoutes(mux)
+	s.registerRoutes(mux)
 	request := func(method, path, body string) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
 		mux.ServeHTTP(w, httptest.NewRequest(method, path, strings.NewReader(body)))
@@ -982,10 +965,10 @@ func TestTodosSummaryTracksLocalMutations(t *testing.T) {
 }
 
 func TestListAfterAdd(t *testing.T) {
-	resetStore()
-	handler("", "POST", `{"title":"a"}`)
-	handler("", "POST", `{"title":"b"}`)
-	w := handler("", "GET", "")
+	s := newTestServer()
+	handler(s, "", "POST", `{"title":"a"}`)
+	handler(s, "", "POST", `{"title":"b"}`)
+	w := handler(s, "", "GET", "")
 	var todos []Todo
 	json.NewDecoder(w.Body).Decode(&todos)
 	if len(todos) != 2 {
@@ -997,8 +980,6 @@ func TestListAfterAdd(t *testing.T) {
 // title cap (400) on POST, PUT and PATCH: rejected requests publish nothing
 // and leave the stored todo unchanged; requests at the limit are accepted.
 func TestBodyAndTitleLimits(t *testing.T) {
-	previousPublisher := publisher
-	defer func() { publisher = previousPublisher }()
 
 	titleJSON := func(title string) string {
 		b, err := json.Marshal(map[string]string{"title": title})
@@ -1033,12 +1014,12 @@ func TestBodyAndTitleLimits(t *testing.T) {
 			{"title of 501 multi-byte runes", titleJSON(strings.Repeat("é", 501)), http.StatusBadRequest},
 		} {
 			t.Run(method+" "+tc.name, func(t *testing.T) {
-				resetStore()
-				store.todos = []Todo{seed}
+				s := newTestServer()
+				s.todos.todos = []Todo{seed}
 				recorder := &recordingPublisher{}
-				publisher = recorder
+				s.publisher = recorder
 
-				w := handler(path, method, tc.body)
+				w := handler(s, path, method, tc.body)
 				if w.Code != tc.want {
 					t.Fatalf("status = %d, want %d", w.Code, tc.want)
 				}
@@ -1051,7 +1032,7 @@ func TestBodyAndTitleLimits(t *testing.T) {
 				if len(recorder.events) != 0 {
 					t.Fatalf("publisher called %d times", len(recorder.events))
 				}
-				if got := store.List(); len(got) != 1 || got[0] != seed {
+				if got := s.todos.List(); len(got) != 1 || got[0] != seed {
 					t.Fatalf("store = %+v, want only the unchanged seed", got)
 				}
 			})

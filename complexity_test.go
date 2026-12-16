@@ -18,9 +18,7 @@ const maxComplexity = 25
 // check was added, with their complexity then. Each may shrink but not grow;
 // delete an entry once its function is back under the limit. A new function
 // never belongs here: split it.
-var knownOver = map[string]int{
-	"main.go:handleTodos": 36,
-}
+var knownOver = map[string]int{}
 
 // TestFunctionComplexity fails when a function in this repository has more
 // than maxComplexity decision points. It needs no tool beyond the Go

@@ -2,7 +2,7 @@
 id: T-009
 title: Pass the stores and publisher to the handlers instead of package variables
 type: chore
-status: ready
+status: in-review
 plan: review
 ---
 

@@ -46,10 +46,6 @@ func (r idempotencyRecord) sameRequest(title, dueDate string) bool {
 	return r.DueDate == dueDate
 }
 
-// idempotency is always set by main (Redis is required); unit tests
-// replace it with a fake.
-var idempotency IdempotencyStore
-
 // idempotencyTTL is how long a completed key is remembered. A retry after
 // that creates a new todo.
 const idempotencyTTL = 24 * time.Hour

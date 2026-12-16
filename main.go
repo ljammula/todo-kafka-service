@@ -175,8 +175,6 @@ func (s *Store) Delete(id string) bool {
 	return false
 }
 
-var store = NewStore()
-
 // titleIsWhitespaceOnly rejects titles with no non-whitespace characters
 // without altering titles that contain visible characters.
 func titleIsWhitespaceOnly(title string) bool {
@@ -217,10 +215,15 @@ type DurableLister interface {
 	List() ([]pgstore.Todo, error)
 }
 
-// durableStore is nil by default so `go test ./...` and any run without
-// TODO_DATABASE_URL set don't require a reachable Postgres -- main wires
-// in a real pgstore.Store only when TODO_DATABASE_URL is set.
-var durableStore DurableLister
+// server holds the dependencies the handlers use, built once in main.
+// durable is nil unless TODO_DATABASE_URL is set, so a run without Postgres
+// still serves the other endpoints.
+type server struct {
+	todos       *Store
+	durable     DurableLister
+	idempotency IdempotencyStore
+	publisher   EventPublisher
+}
 
 func boolFilter(values []string) (*bool, bool) {
 	if values == nil {
@@ -249,7 +252,7 @@ func parseLimit(values []string) (int, bool) {
 	return limit, true
 }
 
-func handleTodoCollection(w http.ResponseWriter, r *http.Request) {
+func (s *server) handleTodoCollection(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	done, validDone := boolFilter(q["done"])
 	overdue, validOverdue := boolFilter(q["overdue"])
@@ -262,14 +265,14 @@ func handleTodoCollection(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	todos := store.filter(done, overdue)
+	todos := s.todos.filter(done, overdue)
 	if limit > 0 && limit < len(todos) {
 		todos = todos[:limit]
 	}
 	jsonNewline(todos, w)
 }
 
-func handleTodos(w http.ResponseWriter, r *http.Request) {
+func (s *server) handleTodos(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/todos")
 	if path != "" {
 		path = strings.TrimPrefix(path, "/")
@@ -278,10 +281,10 @@ func handleTodos(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		if path == "" || path == "/" {
-			handleTodoCollection(w, r)
+			s.handleTodoCollection(w, r)
 			return
 		}
-		if t, ok := store.Get(path); ok {
+		if t, ok := s.todos.Get(path); ok {
 			jsonNewline(t, w)
 			return
 		}
@@ -289,136 +292,14 @@ func handleTodos(w http.ResponseWriter, r *http.Request) {
 		return
 
 	case http.MethodPost:
-		var body struct {
-			Title   string
-			DueDate inputDate `json:"due_date"`
-		}
-		if !decodeBody(w, r, &body) {
-			return
-		}
-		if titleInvalid(body.Title) {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		key := r.Header.Get("Idempotency-Key")
-		// Publishing and key state both outlive a client disconnect: a
-		// publish cancelled after the broker already took the event would
-		// release the key and let the retry publish it again, and a
-		// cancelled Complete would leave the claim looking in flight.
-		// publishTimeout keeps the publish inside the key's claim TTL.
-		keyCtx := context.WithoutCancel(r.Context())
-		if len(key) > maxIdempotencyKeyLen {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		if key != "" {
-			prior, err := idempotency.Claim(r.Context(), key, idempotencyRecord{Title: body.Title, DueDate: string(body.DueDate)})
-			if err != nil {
-				// Without the lookup there is no way to tell a retry from
-				// a new request, so refuse rather than risk a duplicate.
-				log.Printf("claim idempotency key: %v", err)
-				w.WriteHeader(http.StatusServiceUnavailable)
-				return
-			}
-			switch {
-			case prior == nil:
-				// Claimed: fall through and create the todo.
-			case !prior.sameRequest(body.Title, string(body.DueDate)):
-				w.WriteHeader(http.StatusUnprocessableEntity)
-				return
-			case prior.Todo == nil:
-				w.WriteHeader(http.StatusConflict)
-				return
-			default:
-				w.Header().Set("Idempotent-Replayed", "true")
-				w.WriteHeader(http.StatusCreated)
-				jsonNewline(*prior.Todo, w)
-				return
-			}
-		}
-
-		// Publish first, cache second: the in-memory Store below is only
-		// this process's own read cache for an immediate response --
-		// Postgres, materialized by cmd/consumer off this same event, is
-		// the durable store. A publish failure must not report success
-		// with nothing behind it, so the store is only updated once the
-		// event is confirmed queued.
-		id := newTodoID()
-		publishCtx, cancel := context.WithTimeout(keyCtx, publishTimeout)
-		err := publisher.Publish(publishCtx, event.TodoCreated{ID: id, Title: body.Title, CreatedAt: time.Now().UTC()})
-		cancel()
-		if err != nil {
-			log.Printf("publish todo.created for %s: %v", id, err)
-			if key != "" {
-				// Nothing was created, so the client's retry must be
-				// allowed to try again under the same key.
-				if err := idempotency.Release(keyCtx, key); err != nil {
-					log.Printf("release idempotency key: %v", err)
-				}
-			}
-			w.WriteHeader(http.StatusBadGateway)
-			return
-		}
-		t := store.add(Todo{ID: id, Title: body.Title, DueDate: string(body.DueDate)})
-		if key != "" {
-			// The event is already published, so a failure here is logged,
-			// not returned: an error response would invite the very retry
-			// this key exists to absorb.
-			if err := idempotency.Complete(keyCtx, key, idempotencyRecord{Title: body.Title, DueDate: string(body.DueDate), Todo: &t}); err != nil {
-				log.Printf("complete idempotency key for %s: %v", id, err)
-			}
-		}
-		w.WriteHeader(http.StatusCreated)
-		jsonNewline(t, w)
-		return
+		s.createTodo(w, r)
 
 	case http.MethodPut:
-		if path == "" {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		var body struct {
-			Title   string    `json:"title"`
-			Done    bool      `json:"done"`
-			DueDate inputDate `json:"due_date"`
-		}
-		if !decodeBody(w, r, &body) {
-			return
-		}
-		if titleInvalid(body.Title) {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		date := string(body.DueDate)
-		if t, ok := store.patch(path, &body.Title, &body.Done, &date); ok {
-			jsonNewline(t, w)
-			return
-		}
-		w.WriteHeader(http.StatusNotFound)
+		s.replaceTodo(w, r, path)
 		return
 
 	case http.MethodPatch:
-		if path == "" {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		var body todoPatch
-		if !decodeBody(w, r, &body) {
-			return
-		}
-		if body.empty() {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		if body.Title != nil && titleInvalid(*body.Title) {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		if t, ok := store.patch(path, body.Title, body.Done, body.DueDate.value); ok {
-			jsonNewline(t, w)
-			return
-		}
-		w.WriteHeader(http.StatusNotFound)
+		s.patchTodo(w, r, path)
 		return
 
 	case http.MethodDelete:
@@ -426,7 +307,7 @@ func handleTodos(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if store.Delete(path) {
+		if s.todos.Delete(path) {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -436,6 +317,142 @@ func handleTodos(w http.ResponseWriter, r *http.Request) {
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
+}
+
+// createTodo handles POST /todos.
+func (s *server) createTodo(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Title   string
+		DueDate inputDate `json:"due_date"`
+	}
+	if !decodeBody(w, r, &body) {
+		return
+	}
+	if titleInvalid(body.Title) {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	key := r.Header.Get("Idempotency-Key")
+	// Publishing and key state both outlive a client disconnect: a
+	// publish cancelled after the broker already took the event would
+	// release the key and let the retry publish it again, and a
+	// cancelled Complete would leave the claim looking in flight.
+	// publishTimeout keeps the publish inside the key's claim TTL.
+	keyCtx := context.WithoutCancel(r.Context())
+	if len(key) > maxIdempotencyKeyLen {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if key != "" {
+		prior, err := s.idempotency.Claim(r.Context(), key, idempotencyRecord{Title: body.Title, DueDate: string(body.DueDate)})
+		if err != nil {
+			// Without the lookup there is no way to tell a retry from
+			// a new request, so refuse rather than risk a duplicate.
+			log.Printf("claim idempotency key: %v", err)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		switch {
+		case prior == nil:
+			// Claimed: fall through and create the todo.
+		case !prior.sameRequest(body.Title, string(body.DueDate)):
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			return
+		case prior.Todo == nil:
+			w.WriteHeader(http.StatusConflict)
+			return
+		default:
+			w.Header().Set("Idempotent-Replayed", "true")
+			w.WriteHeader(http.StatusCreated)
+			jsonNewline(*prior.Todo, w)
+			return
+		}
+	}
+
+	// Publish first, cache second: the in-memory Store below is only
+	// this process's own read cache for an immediate response --
+	// Postgres, materialized by cmd/consumer off this same event, is
+	// the durable store. A publish failure must not report success
+	// with nothing behind it, so the store is only updated once the
+	// event is confirmed queued.
+	id := newTodoID()
+	publishCtx, cancel := context.WithTimeout(keyCtx, publishTimeout)
+	err := s.publisher.Publish(publishCtx, event.TodoCreated{ID: id, Title: body.Title, CreatedAt: time.Now().UTC()})
+	cancel()
+	if err != nil {
+		log.Printf("publish todo.created for %s: %v", id, err)
+		if key != "" {
+			// Nothing was created, so the client's retry must be
+			// allowed to try again under the same key.
+			if err := s.idempotency.Release(keyCtx, key); err != nil {
+				log.Printf("release idempotency key: %v", err)
+			}
+		}
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	t := s.todos.add(Todo{ID: id, Title: body.Title, DueDate: string(body.DueDate)})
+	if key != "" {
+		// The event is already published, so a failure here is logged,
+		// not returned: an error response would invite the very retry
+		// this key exists to absorb.
+		if err := s.idempotency.Complete(keyCtx, key, idempotencyRecord{Title: body.Title, DueDate: string(body.DueDate), Todo: &t}); err != nil {
+			log.Printf("complete idempotency key for %s: %v", id, err)
+		}
+	}
+	w.WriteHeader(http.StatusCreated)
+	jsonNewline(t, w)
+}
+
+// replaceTodo handles PUT /todos/{id}.
+func (s *server) replaceTodo(w http.ResponseWriter, r *http.Request, path string) {
+	if path == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	var body struct {
+		Title   string    `json:"title"`
+		Done    bool      `json:"done"`
+		DueDate inputDate `json:"due_date"`
+	}
+	if !decodeBody(w, r, &body) {
+		return
+	}
+	if titleInvalid(body.Title) {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	date := string(body.DueDate)
+	if t, ok := s.todos.patch(path, &body.Title, &body.Done, &date); ok {
+		jsonNewline(t, w)
+		return
+	}
+	w.WriteHeader(http.StatusNotFound)
+}
+
+// patchTodo handles PATCH /todos/{id}.
+func (s *server) patchTodo(w http.ResponseWriter, r *http.Request, path string) {
+	if path == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	var body todoPatch
+	if !decodeBody(w, r, &body) {
+		return
+	}
+	if body.empty() {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if body.Title != nil && titleInvalid(*body.Title) {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if t, ok := s.todos.patch(path, body.Title, body.Done, body.DueDate.value); ok {
+		jsonNewline(t, w)
+		return
+	}
+	w.WriteHeader(http.StatusNotFound)
 }
 
 type durableStats struct {
@@ -449,14 +466,14 @@ type todoSummary struct {
 	Open  int `json:"open"`
 }
 
-func handleTodosSummary(w http.ResponseWriter, r *http.Request) {
+func (s *server) handleTodosSummary(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
 
-	todos := store.List()
+	todos := s.todos.List()
 	summary := todoSummary{Total: len(todos)}
 	for _, todo := range todos {
 		if todo.Done {
@@ -483,12 +500,10 @@ func readDurable(w http.ResponseWriter, store DurableLister) ([]pgstore.Todo, bo
 	return todos, true
 }
 
-func handleTodosDurable(w http.ResponseWriter, r *http.Request) {
-	serveDurable(w, r, durableStore)
+func (s *server) handleTodosDurable(w http.ResponseWriter, r *http.Request) {
+	serveDurable(w, r, s.durable)
 }
 
-// serveDurable takes the store as a parameter so tests need not replace the
-// package-level durableStore.
 func serveDurable(w http.ResponseWriter, r *http.Request, store DurableLister) {
 	if r.Method != http.MethodGet {
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -529,14 +544,14 @@ func serveDurable(w http.ResponseWriter, r *http.Request, store DurableLister) {
 	jsonNewline(todos, w)
 }
 
-func handleTodosDurableStats(w http.ResponseWriter, r *http.Request) {
-	// Reject the method before looking at durableStore: even an unavailable
+func (s *server) handleTodosDurableStats(w http.ResponseWriter, r *http.Request) {
+	// Reject the method before looking at the durable store: even an unavailable
 	// store must not turn a non-GET into a durable read.
 	if r.Method != http.MethodGet {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	todos, ok := readDurable(w, durableStore)
+	todos, ok := readDurable(w, s.durable)
 	if !ok {
 		return
 	}
@@ -560,13 +575,13 @@ func handleHealthz(w http.ResponseWriter, r *http.Request) {
 	}{Status: "ok"}, w)
 }
 
-func registerRoutes(mux *http.ServeMux) {
+func (s *server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/healthz", handleHealthz)
-	mux.HandleFunc("/todos", handleTodos)
-	mux.HandleFunc("/todos/", handleTodos)
-	mux.HandleFunc("/todos/summary", handleTodosSummary)
-	mux.HandleFunc("/todos/durable", handleTodosDurable)
-	mux.HandleFunc("/todos/durable/stats", handleTodosDurableStats)
+	mux.HandleFunc("/todos", s.handleTodos)
+	mux.HandleFunc("/todos/", s.handleTodos)
+	mux.HandleFunc("/todos/summary", s.handleTodosSummary)
+	mux.HandleFunc("/todos/durable", s.handleTodosDurable)
+	mux.HandleFunc("/todos/durable/stats", s.handleTodosDurableStats)
 }
 
 func jsonNewline(v any, w http.ResponseWriter) {
@@ -593,10 +608,10 @@ func main() {
 		log.Fatalf("connect to redis: %v", err)
 	}
 	defer rdb.Close()
-	idempotency = redisIdempotencyStore{rdb: rdb}
+	srv := &server{todos: NewStore(), idempotency: redisIdempotencyStore{rdb: rdb}, publisher: noopPublisher{}}
 	log.Printf("redis connected at %s", redisAddr)
 
-	// publisher stays the noopPublisher default (see publisher.go) unless
+	// The publisher stays noopPublisher (see publisher.go) unless
 	// KAFKA_BROKERS is set -- so running this binary with no Kafka
 	// configured behaves exactly as it did before Kafka was added.
 	if brokers := os.Getenv("KAFKA_BROKERS"); brokers != "" {
@@ -606,11 +621,11 @@ func main() {
 		}
 		kp := NewKafkaPublisher(strings.Split(brokers, ","), topic)
 		defer kp.Close()
-		publisher = kp
+		srv.publisher = kp
 		log.Printf("publishing %s to kafka brokers %s, topic %q", event.TodosCreatedTopic, brokers, topic)
 	}
 
-	// durableStore stays nil (see DurableLister above) unless
+	// srv.durable stays nil (see DurableLister above) unless
 	// TODO_DATABASE_URL is set -- a missing or unreachable Postgres must
 	// not prevent the API from serving its existing endpoints, so a
 	// connect failure only logs and continues, mirroring how the Kafka
@@ -621,12 +636,12 @@ func main() {
 			log.Printf("connect durable store: %v -- /todos/durable will be unavailable", err)
 		} else {
 			defer ds.Close()
-			durableStore = cache.NewListCache(rdb, ds, durableListCacheTTL)
+			srv.durable = cache.NewListCache(rdb, ds, durableListCacheTTL)
 			log.Printf("durable store connected, cached in redis for %s", durableListCacheTTL)
 		}
 	}
 
-	registerRoutes(http.DefaultServeMux)
+	srv.registerRoutes(http.DefaultServeMux)
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8080"
