@@ -233,6 +233,22 @@ func boolFilter(values []string) (*bool, bool) {
 	return &value, true
 }
 
+// parseLimit reads a limit query parameter: absent is (0, true), meaning no
+// limit; exactly one positive integer is (n, true); anything else is invalid.
+func parseLimit(values []string) (int, bool) {
+	if values == nil {
+		return 0, true
+	}
+	if len(values) != 1 {
+		return 0, false
+	}
+	limit, err := strconv.Atoi(values[0])
+	if err != nil || limit <= 0 {
+		return 0, false
+	}
+	return limit, true
+}
+
 func handleTodoCollection(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	done, validDone := boolFilter(q["done"])
@@ -241,18 +257,10 @@ func handleTodoCollection(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	var limit int
-	if values, present := q["limit"]; present {
-		if len(values) != 1 {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		var err error
-		limit, err = strconv.Atoi(values[0])
-		if err != nil || limit <= 0 {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
+	limit, validLimit := parseLimit(q["limit"])
+	if !validLimit {
+		w.WriteHeader(http.StatusBadRequest)
+		return
 	}
 	todos := store.filter(done, overdue)
 	if limit > 0 && limit < len(todos) {
@@ -461,12 +469,12 @@ func handleTodosSummary(w http.ResponseWriter, r *http.Request) {
 
 // readDurable centralizes the durable list read and its error responses. Both
 // durable endpoints therefore use exactly the same cache/Postgres path.
-func readDurable(w http.ResponseWriter) ([]pgstore.Todo, bool) {
-	if durableStore == nil {
+func readDurable(w http.ResponseWriter, store DurableLister) ([]pgstore.Todo, bool) {
+	if store == nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return nil, false
 	}
-	todos, err := durableStore.List()
+	todos, err := store.List()
 	if err != nil {
 		log.Printf("list durable todos: %v", err)
 		w.WriteHeader(http.StatusInternalServerError)
@@ -476,6 +484,12 @@ func readDurable(w http.ResponseWriter) ([]pgstore.Todo, bool) {
 }
 
 func handleTodosDurable(w http.ResponseWriter, r *http.Request) {
+	serveDurable(w, r, durableStore)
+}
+
+// serveDurable takes the store as a parameter so tests need not replace the
+// package-level durableStore.
+func serveDurable(w http.ResponseWriter, r *http.Request, store DurableLister) {
 	if r.Method != http.MethodGet {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
@@ -491,7 +505,12 @@ func handleTodosDurable(w http.ResponseWriter, r *http.Request) {
 		}
 		done = values[0] == "true"
 	}
-	todos, ok := readDurable(w)
+	limit, validLimit := parseLimit(r.URL.Query()["limit"])
+	if !validLimit {
+		http.Error(w, "limit must be a positive integer", http.StatusBadRequest)
+		return
+	}
+	todos, ok := readDurable(w, store)
 	if !ok {
 		return
 	}
@@ -504,6 +523,9 @@ func handleTodosDurable(w http.ResponseWriter, r *http.Request) {
 		}
 		todos = filtered
 	}
+	if limit > 0 && limit < len(todos) {
+		todos = todos[:limit]
+	}
 	jsonNewline(todos, w)
 }
 
@@ -514,7 +536,7 @@ func handleTodosDurableStats(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	todos, ok := readDurable(w)
+	todos, ok := readDurable(w, durableStore)
 	if !ok {
 		return
 	}
