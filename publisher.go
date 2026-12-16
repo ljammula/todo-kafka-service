@@ -15,10 +15,8 @@ type EventPublisher interface {
 	Publish(ctx context.Context, evt event.TodoCreated) error
 }
 
-// publisher defaults to noopPublisher so `go test ./...` and any run
-// without KAFKA_BROKERS set behave exactly as before Kafka was added.
-// main wires in a real KafkaPublisher only when KAFKA_BROKERS is set.
-var publisher EventPublisher = noopPublisher{}
+// noopPublisher is the server's publisher when KAFKA_BROKERS is unset, so a
+// run without Kafka behaves exactly as before Kafka was added.
 
 type noopPublisher struct{}
 

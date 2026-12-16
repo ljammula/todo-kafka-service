@@ -116,8 +116,7 @@ Buildgate provides Postgres as a sidecar.
 | `make verify-integration` | Postgres, Kafka and Redis already running (`BG_SERVICE_*` or `PG_ADDR`/`KAFKA_BROKERS`/`REDIS_ADDR`); applies migrations and is Buildgate's `verify_command` |
 
 Every target runs `TestFunctionComplexity` (`complexity_test.go`): a function may have at most 25
-decision points. `handleTodos` was over the limit when the check was added and is listed there as a
-known exception; it may shrink, not grow.
+decision points. `knownOver` there lists any function allowed to stay over the limit (currently none).
 
 ## Design guide
 

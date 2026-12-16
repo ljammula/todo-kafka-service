@@ -7,9 +7,9 @@ import (
 	"time"
 )
 
-func checkDate(t *testing.T, path, method, body string, status int, want string) string {
+func checkDate(t *testing.T, s *server, path, method, body string, status int, want string) string {
 	t.Helper()
-	w := handler(path, method, body)
+	w := handler(s, path, method, body)
 	var todo map[string]json.RawMessage
 	if w.Code != status || json.Unmarshal(w.Body.Bytes(), &todo) != nil || string(todo["due_date"]) != want {
 		t.Fatalf("%s %s got %d %s, want %d due_date %s", method, path, w.Code, w.Body, status, want)
@@ -22,10 +22,10 @@ func checkDate(t *testing.T, path, method, body string, status int, want string)
 }
 
 func TestCreateDueDate(t *testing.T) {
-	resetStore()
-	checkDate(t, "", "POST", `{"title":"none"}`, 201, "")
-	path := checkDate(t, "", "POST", `{"title":"dated","due_date":"2026-12-31"}`, 201, `"2026-12-31"`)
-	checkDate(t, path, "GET", "", 200, `"2026-12-31"`)
+	s := newTestServer()
+	checkDate(t, s, "", "POST", `{"title":"none"}`, 201, "")
+	path := checkDate(t, s, "", "POST", `{"title":"dated","due_date":"2026-12-31"}`, 201, `"2026-12-31"`)
+	checkDate(t, s, path, "GET", "", 200, `"2026-12-31"`)
 }
 
 func TestInvalidDueDate(t *testing.T) {
@@ -34,14 +34,14 @@ func TestInvalidDueDate(t *testing.T) {
 			if method == "PATCH" && date == "null" {
 				continue
 			}
-			resetStore()
-			path := checkDate(t, "", "POST", `{"title":"original","due_date":"2024-02-29"}`, 201, `"2024-02-29"`)
+			s := newTestServer()
+			path := checkDate(t, s, "", "POST", `{"title":"original","due_date":"2024-02-29"}`, 201, `"2024-02-29"`)
 			if method == "POST" {
 				path = ""
 			}
-			before := store.List()[0]
-			w := handler(path, method, `{"title":"changed","done":true,"due_date":`+date+`}`)
-			if got := store.List(); w.Code != 400 || len(got) != 1 || got[0] != before {
+			before := s.todos.List()[0]
+			w := handler(s, path, method, `{"title":"changed","done":true,"due_date":`+date+`}`)
+			if got := s.todos.List(); w.Code != 400 || len(got) != 1 || got[0] != before {
 				t.Errorf("%s %s: status %d, store %v", method, date, w.Code, got)
 			}
 		}
@@ -49,26 +49,26 @@ func TestInvalidDueDate(t *testing.T) {
 }
 
 func TestPatchDueDate(t *testing.T) {
-	resetStore()
-	path := checkDate(t, "", "POST", `{"title":"original","due_date":"2026-12-31"}`, 201, `"2026-12-31"`)
-	checkDate(t, path, "PATCH", `{"done":true}`, 200, `"2026-12-31"`)
-	checkDate(t, path, "PATCH", `{"due_date":null}`, 200, "")
-	checkDate(t, path, "GET", "", 200, "")
-	checkDate(t, path, "PATCH", `{"due_date":"2024-02-29"}`, 200, `"2024-02-29"`)
-	if w := handler("/missing", "PATCH", `{"due_date":null}`); w.Code != 404 {
+	s := newTestServer()
+	path := checkDate(t, s, "", "POST", `{"title":"original","due_date":"2026-12-31"}`, 201, `"2026-12-31"`)
+	checkDate(t, s, path, "PATCH", `{"done":true}`, 200, `"2026-12-31"`)
+	checkDate(t, s, path, "PATCH", `{"due_date":null}`, 200, "")
+	checkDate(t, s, path, "GET", "", 200, "")
+	checkDate(t, s, path, "PATCH", `{"due_date":"2024-02-29"}`, 200, `"2024-02-29"`)
+	if w := handler(s, "/missing", "PATCH", `{"due_date":null}`); w.Code != 404 {
 		t.Fatal(w.Code)
 	}
 }
 func TestPutDueDate(t *testing.T) {
-	resetStore()
-	path := checkDate(t, "", "POST", `{"title":"original"}`, 201, "")
-	checkDate(t, path, "PUT", `{"title":"new","due_date":"2026-12-31"}`, 200, `"2026-12-31"`)
-	checkDate(t, path, "PUT", `{"title":"new"}`, 200, "")
+	s := newTestServer()
+	path := checkDate(t, s, "", "POST", `{"title":"original"}`, 201, "")
+	checkDate(t, s, path, "PUT", `{"title":"new","due_date":"2026-12-31"}`, 200, `"2026-12-31"`)
+	checkDate(t, s, path, "PUT", `{"title":"new"}`, 200, "")
 }
 
-func checkOverdue(t *testing.T, query, want string) {
+func checkOverdue(t *testing.T, s *server, query, want string) {
 	t.Helper()
-	w := handler("?overdue="+query, "GET", "")
+	w := handler(s, "?overdue="+query, "GET", "")
 	var todos []Todo
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &todos) != nil || todos == nil {
 		t.Fatalf("%s: %d %s", query, w.Code, w.Body)
@@ -82,30 +82,31 @@ func checkOverdue(t *testing.T, query, want string) {
 	}
 }
 
-func seedOverdue() {
-	resetStore()
-	store.now = func() time.Time { return time.Date(2030, 12, 31, 20, 0, 0, 0, time.FixedZone("west", -5*3600)) }
-	store.todos = []Todo{
+func seedOverdue() *server {
+	s := newTestServer()
+	s.todos.now = func() time.Time { return time.Date(2030, 12, 31, 20, 0, 0, 0, time.FixedZone("west", -5*3600)) }
+	s.todos.todos = []Todo{
 		{ID: "done", Done: true, DueDate: "2030-12-30"},
 		{ID: "none"},
 		{ID: "past", DueDate: "2030-12-31"},
 		{ID: "today", DueDate: "2031-01-01"},
 		{ID: "future", DueDate: "2031-01-02"},
 	}
+	return s
 }
 func TestOverdueUTC(t *testing.T) {
-	seedOverdue()
-	checkOverdue(t, "true", "past")
-	checkOverdue(t, "false", "done,none,today,future")
+	s := seedOverdue()
+	checkOverdue(t, s, "true", "past")
+	checkOverdue(t, s, "false", "done,none,today,future")
 }
 
 func TestOverdueQuery(t *testing.T) {
-	seedOverdue()
-	checkOverdue(t, "true&done=false", "past")
-	checkOverdue(t, "true&done=true", "")
-	checkOverdue(t, "false&done=false&limit=1", "none")
+	s := seedOverdue()
+	checkOverdue(t, s, "true&done=false", "past")
+	checkOverdue(t, s, "true&done=true", "")
+	checkOverdue(t, s, "false&done=false&limit=1", "none")
 	for _, value := range []string{"", "TRUE", "1", "yes", "true&overdue=false"} {
-		if w := handler("?overdue="+value, "GET", ""); w.Code != 400 {
+		if w := handler(s, "?overdue="+value, "GET", ""); w.Code != 400 {
 			t.Errorf("overdue=%s got %d", value, w.Code)
 		}
 	}
