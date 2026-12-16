@@ -470,3 +470,42 @@ func TestDurableListCacheReadThroughAndInvalidate(t *testing.T) {
 		t.Fatalf("List after invalidation: err=%v, want %s in %+v", err, second, todos)
 	}
 }
+
+// TestDurableListCacheLoadsLegacyKeys: a list cached before pgstore.Todo had
+// json tags (keys ID, Title, Done, CreatedAt) is still served from Redis with
+// every field intact, and the next miss writes the lowercase keys.
+func TestDurableListCacheLoadsLegacyKeys(t *testing.T) {
+	rdb := connectRedis(t)
+	ctx := context.Background()
+	ds, err := pgstore.New(requireEnv(t, "TODO_DATABASE_URL"))
+	if err != nil {
+		t.Fatalf("connect to postgres: %v", err)
+	}
+	t.Cleanup(func() { ds.Close() })
+	t.Cleanup(func() { cache.InvalidateDurableList(ctx, rdb) })
+
+	legacy := `[{"ID":"legacy-1","Title":"old","Done":true,"CreatedAt":"2026-01-02T03:04:05Z"}]`
+	if err := rdb.Set(ctx, cache.DurableListKey, legacy, time.Minute).Err(); err != nil {
+		t.Fatalf("seed cache: %v", err)
+	}
+	lister := cache.NewListCache(rdb, ds, time.Minute)
+	todos, err := lister.List()
+	if err != nil || len(todos) != 1 {
+		t.Fatalf("List: err=%v todos=%+v, want the one cached todo", err, todos)
+	}
+	want := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	if got := todos[0]; got.ID != "legacy-1" || got.Title != "old" || !got.Done || !got.CreatedAt.Equal(want) {
+		t.Fatalf("legacy entry decoded as %+v", got)
+	}
+
+	if err := cache.InvalidateDurableList(ctx, rdb); err != nil {
+		t.Fatalf("InvalidateDurableList: %v", err)
+	}
+	if _, err := lister.List(); err != nil {
+		t.Fatalf("List on a miss: %v", err)
+	}
+	raw, err := rdb.Get(ctx, cache.DurableListKey).Result()
+	if err != nil || strings.Contains(raw, `"CreatedAt"`) {
+		t.Fatalf("a miss should cache lowercase keys: err=%v raw=%q", err, raw)
+	}
+}

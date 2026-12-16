@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"todo-service/event"
 	"todo-service/pgstore"
@@ -1054,5 +1055,50 @@ func TestBodyAndTitleLimits(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestDurableJSONKeys asserts the raw key names of GET /todos/durable, not a
+// decode back into pgstore.Todo, so a renamed or untagged field fails it.
+func TestDurableJSONKeys(t *testing.T) {
+	created := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	stored := []pgstore.Todo{
+		{ID: "a", Title: "open", Done: false, CreatedAt: created},
+		{ID: "b", Title: "closed", Done: true, CreatedAt: created},
+	}
+	for _, test := range []struct {
+		name  string
+		todos []pgstore.Todo
+		query string
+		ids   []string
+	}{
+		{"populated", stored, "", []string{"a", "b"}},
+		{"filtered", stored, "?done=true", []string{"b"}},
+		{"empty", nil, "", nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			prev := durableStore
+			durableStore = fakeDurable{todos: test.todos}
+			defer func() { durableStore = prev }()
+
+			w := durableRequest(http.MethodGet, "/todos/durable"+test.query)
+			var got []map[string]any
+			if err := json.NewDecoder(w.Body).Decode(&got); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			if len(got) != len(test.ids) {
+				t.Fatalf("got %d items, want %d", len(got), len(test.ids))
+			}
+			for i, item := range got {
+				if len(item) != 4 || item["id"] != test.ids[i] || item["created_at"] != "2026-01-02T03:04:05Z" {
+					t.Fatalf("item = %v, want exactly id, title, done, created_at", item)
+				}
+				for _, key := range []string{"title", "done"} {
+					if _, ok := item[key]; !ok {
+						t.Fatalf("missing key %q in %v", key, item)
+					}
+				}
+			}
+		})
 	}
 }

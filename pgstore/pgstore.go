@@ -8,6 +8,7 @@ package pgstore
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -18,11 +19,33 @@ import (
 // in package main (which this package cannot import), since persistence
 // and the HTTP response shape are different concerns that happen to look
 // alike today.
+//
+// The JSON shape is shared by GET /todos/durable and the Redis list cache.
 type Todo struct {
-	ID        string
-	Title     string
-	Done      bool
-	CreatedAt time.Time
+	ID        string    `json:"id"`
+	Title     string    `json:"title"`
+	Done      bool      `json:"done"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// UnmarshalJSON also accepts the key "CreatedAt", which entries cached
+// before Todo had json tags carry (Go's case-insensitive matching does not
+// bridge created_at and CreatedAt). Without it such an entry would load
+// with a zero creation time until it expires.
+func (t *Todo) UnmarshalJSON(b []byte) error {
+	type plain Todo
+	aux := struct {
+		plain
+		Legacy time.Time `json:"CreatedAt"`
+	}{}
+	if err := json.Unmarshal(b, &aux); err != nil {
+		return fmt.Errorf("decode todo: %w", err)
+	}
+	*t = Todo(aux.plain)
+	if t.CreatedAt.IsZero() {
+		t.CreatedAt = aux.Legacy
+	}
+	return nil
 }
 
 // Store is a connection pool against one Postgres database whose schema
