@@ -475,6 +475,53 @@ func TestDurableListCacheReadThroughAndInvalidate(t *testing.T) {
 	}
 }
 
+// TestListCacheHealsUndecodableValue sets the durable list key to a value
+// that is not JSON: List must ignore it, return the Postgres rows with no
+// error, and leave valid JSON under the key.
+func TestListCacheHealsUndecodableValue(t *testing.T) {
+	rdb := connectRedis(t)
+	ctx := context.Background()
+	ds, err := pgstore.New(requireEnv(t, "TODO_DATABASE_URL"))
+	if err != nil {
+		t.Fatalf("connect to postgres: %v", err)
+	}
+	t.Cleanup(func() { ds.Close() })
+	t.Cleanup(func() { cache.InvalidateDurableList(ctx, rdb) })
+
+	id := fmt.Sprintf("verify-integration-cache-bad-%d", time.Now().UnixNano())
+	if err := ds.AddWithID(id, "heals", time.Time{}); err != nil {
+		t.Fatalf("AddWithID: %v", err)
+	}
+	t.Cleanup(func() { ds.Delete(id) })
+	if err := rdb.Set(ctx, cache.DurableListKey, "not json", time.Minute).Err(); err != nil {
+		t.Fatalf("seed bad cache value: %v", err)
+	}
+
+	todos, err := cache.NewListCache(rdb, ds, time.Minute).List()
+	if err != nil {
+		t.Fatalf("List with an undecodable cached value: %v", err)
+	}
+	found := false
+	for _, td := range todos {
+		found = found || td.ID == id
+	}
+	if !found {
+		t.Fatalf("List = %+v, want the Postgres row %s", todos, id)
+	}
+
+	raw, err := rdb.Get(ctx, cache.DurableListKey).Bytes()
+	if err != nil {
+		t.Fatalf("read healed cache key: %v", err)
+	}
+	var cached []pgstore.Todo
+	if err := json.Unmarshal(raw, &cached); err != nil {
+		t.Fatalf("cache key still undecodable after List: %q: %v", raw, err)
+	}
+	if len(cached) != len(todos) {
+		t.Fatalf("healed cache has %d todos, List returned %d", len(cached), len(todos))
+	}
+}
+
 // requireFirstOnly checks that limit=1 returns only the oldest row and leaves
 // the shared durable-list cache key in place.
 func requireFirstOnly(t *testing.T, request func(string) []pgstore.Todo, rdb *redis.Client, firstID, phase string) {
