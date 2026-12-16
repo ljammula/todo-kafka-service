@@ -312,7 +312,7 @@ func handleTodos(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if key != "" {
-			prior, err := idempotency.Claim(r.Context(), key, body.Title)
+			prior, err := idempotency.Claim(r.Context(), key, idempotencyRecord{Title: body.Title, DueDate: string(body.DueDate)})
 			if err != nil {
 				// Without the lookup there is no way to tell a retry from
 				// a new request, so refuse rather than risk a duplicate.
@@ -323,7 +323,7 @@ func handleTodos(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case prior == nil:
 				// Claimed: fall through and create the todo.
-			case prior.Title != body.Title:
+			case !prior.sameRequest(body.Title, string(body.DueDate)):
 				w.WriteHeader(http.StatusUnprocessableEntity)
 				return
 			case prior.Todo == nil:
@@ -364,7 +364,7 @@ func handleTodos(w http.ResponseWriter, r *http.Request) {
 			// The event is already published, so a failure here is logged,
 			// not returned: an error response would invite the very retry
 			// this key exists to absorb.
-			if err := idempotency.Complete(keyCtx, key, idempotencyRecord{Title: body.Title, Todo: &t}); err != nil {
+			if err := idempotency.Complete(keyCtx, key, idempotencyRecord{Title: body.Title, DueDate: string(body.DueDate), Todo: &t}); err != nil {
 				log.Printf("complete idempotency key for %s: %v", id, err)
 			}
 		}

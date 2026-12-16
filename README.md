@@ -13,7 +13,7 @@ consumer (`cmd/consumer`).
 +-------------------------- API (main.go) ---------------------------+
 |  1. key given?  Redis SET NX idempotency:post-todos:k  (30s)       |
 |       taken, done      -> 201 + original todo (Idempotent-Replayed)|
-|       taken, in flight -> 409      other title -> 422              |
+|       taken, in flight -> 409   other title or due_date -> 422    |
 |       Redis error      -> 503                                      |
 |  2. publish TodoCreated{id,title,created_at}, 10s cap ------+      |
 |       fails -> release key, 502                             |      |

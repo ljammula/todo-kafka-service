@@ -381,7 +381,8 @@ func TestRedisIdempotencyStoreRoundTrip(t *testing.T) {
 	key := fmt.Sprintf("verify-integration-%d", time.Now().UnixNano())
 	t.Cleanup(func() { store.Release(ctx, key) })
 
-	prior, err := store.Claim(ctx, key, "buy milk")
+	pending := idempotencyRecord{Title: "buy milk", DueDate: "2026-01-01"}
+	prior, err := store.Claim(ctx, key, pending)
 	if err != nil || prior != nil {
 		t.Fatalf("first Claim: prior=%+v err=%v, want a fresh claim", prior, err)
 	}
@@ -389,19 +390,19 @@ func TestRedisIdempotencyStoreRoundTrip(t *testing.T) {
 		t.Fatalf("in-flight claim TTL = %v, want (0, %v]", ttl, idempotencyClaimTTL)
 	}
 
-	prior, err = store.Claim(ctx, key, "buy milk")
-	if err != nil || prior == nil || prior.Todo != nil {
+	prior, err = store.Claim(ctx, key, pending)
+	if err != nil || prior == nil || prior.Todo != nil || prior.DueDate != pending.DueDate {
 		t.Fatalf("Claim while in flight: prior=%+v err=%v, want a pending record", prior, err)
 	}
 
-	todo := Todo{ID: "abc", Title: "buy milk"}
-	if err := store.Complete(ctx, key, idempotencyRecord{Title: "buy milk", Todo: &todo}); err != nil {
+	todo := Todo{ID: "abc", Title: "buy milk", DueDate: "2026-01-01"}
+	if err := store.Complete(ctx, key, idempotencyRecord{Title: "buy milk", DueDate: "2026-01-01", Todo: &todo}); err != nil {
 		t.Fatalf("Complete: %v", err)
 	}
 	if ttl := rdb.TTL(ctx, idempotencyKey(key)).Val(); ttl <= idempotencyClaimTTL {
 		t.Fatalf("completed key TTL = %v, want the longer %v", ttl, idempotencyTTL)
 	}
-	prior, err = store.Claim(ctx, key, "buy milk")
+	prior, err = store.Claim(ctx, key, pending)
 	if err != nil || prior == nil || prior.Todo == nil || *prior.Todo != todo {
 		t.Fatalf("Claim after Complete: prior=%+v err=%v, want the stored todo", prior, err)
 	}
@@ -409,7 +410,7 @@ func TestRedisIdempotencyStoreRoundTrip(t *testing.T) {
 	if err := store.Release(ctx, key); err != nil {
 		t.Fatalf("Release: %v", err)
 	}
-	prior, err = store.Claim(ctx, key, "buy milk")
+	prior, err = store.Claim(ctx, key, pending)
 	if err != nil || prior != nil {
 		t.Fatalf("Claim after Release: prior=%+v err=%v, want a fresh claim", prior, err)
 	}

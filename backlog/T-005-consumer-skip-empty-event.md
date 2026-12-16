@@ -2,7 +2,7 @@
 id: T-005
 title: Skip consumed events with an empty id or title
 type: bug
-status: ready
+status: in-review
 plan: auto
 ---
 
