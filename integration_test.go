@@ -337,6 +337,9 @@ func TestDurableEndpointFiltering(t *testing.T) {
 		t.Fatalf("durable order is unexpected: open=%d done=%d", completeOpenAt, completeDoneAt)
 	}
 
+	requireFirstOnly(t, request, rdb, complete[0].ID, "cold")
+	requireFirstOnly(t, request, rdb, complete[0].ID, "warm")
+
 	warmComplete := request("/todos/durable")
 	if _, ok := contains(warmComplete, openID); !ok {
 		t.Fatalf("warm complete response omitted %s", openID)
@@ -469,5 +472,18 @@ func TestDurableListCacheReadThroughAndInvalidate(t *testing.T) {
 	todos, err = lister.List()
 	if err != nil || !contains(todos, second) {
 		t.Fatalf("List after invalidation: err=%v, want %s in %+v", err, second, todos)
+	}
+}
+
+// requireFirstOnly checks that limit=1 returns only the oldest row and leaves
+// the shared durable-list cache key in place.
+func requireFirstOnly(t *testing.T, request func(string) []pgstore.Todo, rdb *redis.Client, firstID, phase string) {
+	t.Helper()
+	limited := request("/todos/durable?limit=1")
+	if len(limited) != 1 || limited[0].ID != firstID {
+		t.Fatalf("%s limit=1 read = %+v, want only %s", phase, limited, firstID)
+	}
+	if rdb.Exists(context.Background(), cache.DurableListKey).Val() != 1 {
+		t.Fatalf("%s limit=1 read lost the durable-list cache key", phase)
 	}
 }

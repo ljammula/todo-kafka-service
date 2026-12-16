@@ -1056,3 +1056,75 @@ func TestBodyAndTitleLimits(t *testing.T) {
 		}
 	}
 }
+
+func serveDurableRequest(target string, store DurableLister) *httptest.ResponseRecorder {
+	w := httptest.NewRecorder()
+	serveDurable(w, httptest.NewRequest(http.MethodGet, target, nil), store)
+	return w
+}
+
+func TestTodosDurableLimit(t *testing.T) {
+	todos := []pgstore.Todo{
+		{ID: "a"}, {ID: "b", Done: true}, {ID: "c"}, {ID: "d", Done: true},
+	}
+	for _, test := range []struct {
+		name, query string
+		want        []string
+	}{
+		{"one", "?limit=1", []string{"a"}},
+		{"two", "?limit=2", []string{"a", "b"}},
+		{"equal to length", "?limit=4", []string{"a", "b", "c", "d"}},
+		{"above length", "?limit=99", []string{"a", "b", "c", "d"}},
+		{"after the done filter", "?done=true&limit=1", []string{"b"}},
+		{"no limit", "", []string{"a", "b", "c", "d"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			w := serveDurableRequest("/todos/durable"+test.query, fakeDurable{todos: todos})
+			if w.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d", w.Code)
+			}
+			var got []pgstore.Todo
+			if err := json.NewDecoder(w.Body).Decode(&got); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			var ids []string
+			for _, todo := range got {
+				ids = append(ids, todo.ID)
+			}
+			if !reflect.DeepEqual(ids, test.want) {
+				t.Fatalf("expected %v, got %v", test.want, ids)
+			}
+		})
+	}
+}
+
+func TestTodosDurableRejectsInvalidLimitWithoutReading(t *testing.T) {
+	for _, query := range []string{"?limit=0", "?limit=-1", "?limit=x", "?limit=1&limit=2", "?limit="} {
+		t.Run(query, func(t *testing.T) {
+			lister := &countingDurable{}
+			w := serveDurableRequest("/todos/durable"+query, lister)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400, got %d", w.Code)
+			}
+			if !strings.Contains(w.Body.String(), "limit must be a positive integer") {
+				t.Fatalf("unexpected error %q", w.Body.String())
+			}
+			if lister.calls != 0 {
+				t.Fatalf("durable store was read %d times", lister.calls)
+			}
+		})
+	}
+}
+
+func TestTodosDurableBadLimitBeatsUnavailableStore(t *testing.T) {
+	if w := serveDurableRequest("/todos/durable?limit=0", nil); w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d", w.Code)
+	}
+}
+
+func TestTodosDurableLimitStoreError(t *testing.T) {
+	w := serveDurableRequest("/todos/durable?limit=1", fakeDurable{err: errors.New("boom")})
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500, got %d", w.Code)
+	}
+}

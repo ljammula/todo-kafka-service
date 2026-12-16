@@ -83,7 +83,7 @@ make db-migrate up
 | `GET /todos/summary` | Synchronous counts of this API process's in-memory todos; not a durable or cluster-wide aggregate |
 | `POST /todos` | Publish `todos.created`; optional `Idempotency-Key` header (max 255 chars); body max 1 MiB (413), title max 500 characters (400) |
 | `PUT`, `PATCH`, `DELETE /todos/{id}` | In-memory todos only; PUT and PATCH body max 1 MiB (413), title max 500 characters (400) |
-| `GET /todos/durable` | Unchanged Postgres-backed collection, oldest `created_at` first (stamped by the API, not the consumer), cached in Redis for 30s; its behavior is separate from the in-memory `/todos` filter |
+| `GET /todos/durable` | Unchanged Postgres-backed collection, oldest `created_at` first (stamped by the API, not the consumer), cached in Redis for 30s; optional `done=true\|false` and `limit` (positive integer: the first N rows after `done`; anything else returns 400); its behavior is separate from the in-memory `/todos` filter |
 
 `GET /todos/summary` returns integer `total`, `done`, and `open` counts from
 the in-memory store snapshot of the API process handling the request. It does

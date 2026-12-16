@@ -2,7 +2,7 @@
 id: T-007
 title: Add a limit query parameter to GET /todos/durable
 type: feature
-status: ready
+status: in-review
 plan: auto
 ---
 
