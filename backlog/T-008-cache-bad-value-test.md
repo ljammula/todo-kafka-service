@@ -2,7 +2,7 @@
 id: T-008
 title: Test ListCache recovery from an undecodable cached value
 type: chore
-status: ready
+status: in-review
 plan: auto
 ---
 
