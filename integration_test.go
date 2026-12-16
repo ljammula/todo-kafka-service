@@ -534,3 +534,53 @@ func requireFirstOnly(t *testing.T, request func(string) []pgstore.Todo, rdb *re
 		t.Fatalf("%s limit=1 read lost the durable-list cache key", phase)
 	}
 }
+
+// TestDurableListCacheRefreshesPreTagEntry seeds the cache with the
+// capitalised-key body written before the json tags: the zero created_at
+// must not be served; the entry is refreshed from Postgres with new keys.
+func TestDurableListCacheRefreshesPreTagEntry(t *testing.T) {
+	rdb := connectRedis(t)
+	ctx := context.Background()
+	ds, err := pgstore.New(requireEnv(t, "TODO_DATABASE_URL"))
+	if err != nil {
+		t.Fatalf("connect to postgres: %v", err)
+	}
+	t.Cleanup(func() { ds.Close() })
+	t.Cleanup(func() { cache.InvalidateDurableList(ctx, rdb) })
+
+	id := fmt.Sprintf("verify-integration-pretag-%d", time.Now().UnixNano())
+	if err := ds.AddWithID(id, "pre-tag", time.Time{}); err != nil {
+		t.Fatalf("AddWithID: %v", err)
+	}
+	t.Cleanup(func() { ds.Delete(id) })
+
+	old := fmt.Sprintf(`[{"ID":%q,"Title":"pre-tag","Done":true,"CreatedAt":"0001-01-01T00:00:00Z"}]`, id)
+	if err := rdb.Set(ctx, cache.DurableListKey, old, time.Minute).Err(); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	lister := cache.NewListCache(rdb, ds, time.Minute)
+	todos, err := lister.List()
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	var found bool
+	for _, td := range todos {
+		if td.ID == id {
+			found = true
+			if td.CreatedAt.IsZero() || td.Done {
+				t.Fatalf("served the stale entry: %+v", td)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("%s missing from %+v", id, todos)
+	}
+	raw := rdb.Get(ctx, cache.DurableListKey).Val()
+	if !strings.Contains(raw, `"created_at"`) || strings.Contains(raw, `"CreatedAt"`) {
+		t.Fatalf("cache not rewritten with lowercase keys: %s", raw)
+	}
+	again, err := lister.List()
+	if err != nil || len(again) != len(todos) {
+		t.Fatalf("cache hit differs: err=%v %d vs %d", err, len(again), len(todos))
+	}
+}

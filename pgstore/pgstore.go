@@ -19,10 +19,10 @@ import (
 // and the HTTP response shape are different concerns that happen to look
 // alike today.
 type Todo struct {
-	ID        string
-	Title     string
-	Done      bool
-	CreatedAt time.Time
+	ID        string    `json:"id"`
+	Title     string    `json:"title"`
+	Done      bool      `json:"done"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // Store is a connection pool against one Postgres database whose schema

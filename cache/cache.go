@@ -56,9 +56,13 @@ func (c *ListCache) List() ([]pgstore.Todo, error) {
 	if err == nil {
 		var todos []pgstore.Todo
 		if err := json.Unmarshal(cached, &todos); err == nil {
-			return todos, nil
+			if hasCreatedAt(todos) {
+				return todos, nil
+			}
+			log.Printf("cache: discard %s written before json tags (no created_at)", DurableListKey)
+		} else {
+			log.Printf("cache: discard undecodable %s: %v", DurableListKey, err)
 		}
-		log.Printf("cache: discard undecodable %s: %v", DurableListKey, err)
 	} else if !errors.Is(err, redis.Nil) {
 		log.Printf("cache: get %s: %v -- reading postgres", DurableListKey, err)
 	}
@@ -78,6 +82,19 @@ func (c *ListCache) List() ([]pgstore.Todo, error) {
 		}
 	}
 	return todos, nil
+}
+
+// hasCreatedAt reports whether every todo decoded a created_at. An entry
+// cached before the json tags used capitalised keys: Go still decodes ID,
+// Title and Done from them but leaves CreatedAt zero, and a stored row never
+// has a zero created_at, so such an entry is refreshed from Postgres.
+func hasCreatedAt(todos []pgstore.Todo) bool {
+	for _, td := range todos {
+		if td.CreatedAt.IsZero() {
+			return false
+		}
+	}
+	return true
 }
 
 // Connect opens a client against addr (host:port) and pings it, so a

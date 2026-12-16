@@ -2,7 +2,7 @@
 id: T-006
 title: Use lowercase JSON keys on GET /todos/durable
 type: bug
-status: ready
+status: in-review
 plan: auto
 ---
 
