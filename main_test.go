@@ -1145,13 +1145,8 @@ func TestTodosDurableRawKeys(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			resetStore()
-			prev := durableStore
-			durableStore = fakeDurable{todos: []pgstore.Todo{{ID: "1", Title: "a", Done: true, CreatedAt: created}}}
-			defer func() { durableStore = prev }()
-
-			w := httptest.NewRecorder()
-			handleTodosDurable(w, httptest.NewRequest(http.MethodGet, "/todos/durable"+tt.query, nil))
+			store := fakeDurable{todos: []pgstore.Todo{{ID: "1", Title: "a", Done: true, CreatedAt: created}}}
+			w := serveDurableRequest("/todos/durable"+tt.query, store)
 			if w.Code != 200 {
 				t.Fatalf("expected 200, got %d", w.Code)
 			}
