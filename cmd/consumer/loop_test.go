@@ -161,6 +161,33 @@ func TestRunSkipsMalformedMessage(t *testing.T) {
 	}
 }
 
+func TestRunSkipsInvalidEvent(t *testing.T) {
+	for _, tc := range []struct{ name, raw string }{
+		{"empty object", `{}`},
+		{"null", `null`},
+		{"empty id", `{"title":"x"}`},
+		{"blank title", `{"id":"bad","title":"  "}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := &fakeWorld{}
+			w.queue = []kafka.Message{{Key: []byte("bad"), Value: []byte(tc.raw)}, todoMsg(t, "B")}
+			var invalidations int
+
+			runToEOF(t, newConsumer(w, &invalidations))
+
+			if fmt.Sprint(w.commits) != "[bad B]" {
+				t.Errorf("commits = %v, want [bad B]", w.commits)
+			}
+			if got := fmt.Sprint(w.log); got != "[fetch bad commit bad fetch B store B commit B]" {
+				t.Errorf("log = %v, want only B stored", w.log)
+			}
+			if invalidations != 1 {
+				t.Errorf("invalidations = %d, want 1 (valid event only)", invalidations)
+			}
+		})
+	}
+}
+
 func TestRunInvalidatesOnceAfterSave(t *testing.T) {
 	w := &fakeWorld{failures: map[string]int{"A": 2}}
 	w.queue = []kafka.Message{todoMsg(t, "A")}
