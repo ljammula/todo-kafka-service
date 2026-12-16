@@ -51,16 +51,18 @@ func (c *consumer) Run(ctx context.Context) error {
 }
 
 // handle returns an error only when ctx ends while a save is being retried;
-// malformed-message, cache and commit failures are logged.
+// skipped-message, cache and commit failures are logged.
 func (c *consumer) handle(ctx context.Context, msg kafka.Message) error {
 	var evt event.TodoCreated
 	if err := json.Unmarshal(msg.Value, &evt); err != nil {
 		// A malformed message can never become well-formed by
 		// redelivery -- commit past it rather than retrying forever.
-		log.Printf("skip malformed message at offset %d: %v", msg.Offset, err)
-		if err := c.src.CommitMessages(ctx, msg); err != nil {
-			log.Printf("commit malformed message at offset %d: %v", msg.Offset, err)
-		}
+		c.skip(ctx, msg, fmt.Sprintf("malformed (%v)", err))
+		return nil
+	}
+	if !evt.Valid() {
+		// Same reasoning: an empty id or blank title will not improve.
+		c.skip(ctx, msg, "invalid")
 		return nil
 	}
 
@@ -80,6 +82,15 @@ func (c *consumer) handle(ctx context.Context, msg kafka.Message) error {
 	}
 	log.Printf("persisted todo %s (%q)", evt.ID, evt.Title)
 	return nil
+}
+
+// skip logs and commits past a message that must not be saved. The body is
+// not logged.
+func (c *consumer) skip(ctx context.Context, msg kafka.Message, reason string) {
+	log.Printf("skip %s message at offset %d", reason, msg.Offset)
+	if err := c.src.CommitMessages(ctx, msg); err != nil {
+		log.Printf("commit skipped message at offset %d: %v", msg.Offset, err)
+	}
 }
 
 // persist saves evt, retrying until it succeeds or ctx ends. Retrying is

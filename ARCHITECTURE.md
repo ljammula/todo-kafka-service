@@ -23,7 +23,7 @@ separate service package.
 |---|---|
 | Processes | Two: the API and the consumer. The API keeps its own in-memory todos, so they are per process |
 | Write path | `POST /todos` publishes `todos.created` to Kafka; the consumer inserts into Postgres. A todo is durable only after the consumer has handled its event |
-| Delivery contract | At-least-once: the consumer inserts with `ON CONFLICT (id) DO NOTHING` and commits the offset after the insert; a failed insert is retried in place, later messages wait |
+| Delivery contract | At-least-once: the consumer inserts with `ON CONFLICT (id) DO NOTHING` and commits the offset after the insert; a failed insert is retried in place, later messages wait; a malformed or invalid event (empty id, blank title) is committed without saving |
 | Cache | Redis, shared: `todos:durable:list`, TTL 30 s, deleted by the consumer after an insert. A Redis error reads Postgres and skips the write-back |
 | Idempotency | `Idempotency-Key` on `POST /todos`: Redis claim for 30 s, result kept 24 h |
 | Timeouts in use | Redis cache call 100 ms; idempotency store call 2 s; Kafka publish 10 s |
