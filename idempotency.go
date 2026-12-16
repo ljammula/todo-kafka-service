@@ -16,10 +16,11 @@ import (
 // main_test.go's unit tests never need a live Redis -- the same shape as
 // EventPublisher in publisher.go.
 type IdempotencyStore interface {
-	// Claim reserves key for a request creating title. A nil record means
+	// Claim reserves key for a request that would create rec (title and
+	// due date, no todo yet). A nil record means
 	// the caller now owns key and must Complete or Release it; a non-nil
 	// record is what an earlier request with the same key left behind.
-	Claim(ctx context.Context, key, title string) (*idempotencyRecord, error)
+	Claim(ctx context.Context, key string, rec idempotencyRecord) (*idempotencyRecord, error)
 	Complete(ctx context.Context, key string, rec idempotencyRecord) error
 	Release(ctx context.Context, key string) error
 }
@@ -27,8 +28,22 @@ type IdempotencyStore interface {
 // idempotencyRecord is the value stored under one key. Todo is nil while
 // the claiming request is still in flight.
 type idempotencyRecord struct {
-	Title string `json:"title"`
-	Todo  *Todo  `json:"todo,omitempty"`
+	Title   string `json:"title"`
+	DueDate string `json:"due_date,omitempty"`
+	Todo    *Todo  `json:"todo,omitempty"`
+}
+
+// sameRequest reports whether the request that made r asked for this title
+// and due date. A completed record written before DueDate was stored falls
+// back to its todo's due date, so a retry during a rollout still replays.
+func (r idempotencyRecord) sameRequest(title, dueDate string) bool {
+	if r.Title != title {
+		return false
+	}
+	if r.DueDate == "" && r.Todo != nil {
+		return r.Todo.DueDate == dueDate
+	}
+	return r.DueDate == dueDate
 }
 
 // idempotency is always set by main (Redis is required); unit tests
@@ -59,10 +74,10 @@ type redisIdempotencyStore struct {
 
 func idempotencyKey(key string) string { return "idempotency:post-todos:" + key }
 
-func (s redisIdempotencyStore) Claim(ctx context.Context, key, title string) (*idempotencyRecord, error) {
+func (s redisIdempotencyStore) Claim(ctx context.Context, key string, rec idempotencyRecord) (*idempotencyRecord, error) {
 	ctx, cancel := context.WithTimeout(ctx, idempotencyCallTimeout)
 	defer cancel()
-	pending, err := json.Marshal(idempotencyRecord{Title: title})
+	pending, err := json.Marshal(rec)
 	if err != nil {
 		return nil, err
 	}
@@ -84,11 +99,11 @@ func (s redisIdempotencyStore) Claim(ctx context.Context, key, title string) (*i
 		if err != nil {
 			return nil, err
 		}
-		var rec idempotencyRecord
-		if err := json.Unmarshal(body, &rec); err != nil {
+		var prior idempotencyRecord
+		if err := json.Unmarshal(body, &prior); err != nil {
 			return nil, err
 		}
-		return &rec, nil
+		return &prior, nil
 	}
 	return nil, errors.New("idempotency key released and re-claimed concurrently")
 }

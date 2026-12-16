@@ -2,7 +2,7 @@
 id: T-004
 title: Return 422 when an Idempotency-Key is reused with a different due_date
 type: bug
-status: ready
+status: in-review
 plan: auto
 ---
 
