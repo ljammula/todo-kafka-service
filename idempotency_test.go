@@ -48,6 +48,7 @@ func (f *fakeIdempotency) Release(_ context.Context, key string) error {
 // countingPublisher records every event it's asked to publish, failing
 // with err when set.
 type countingPublisher struct {
+	noopPublisher
 	published []event.TodoCreated
 	err       error
 }

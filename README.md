@@ -31,6 +31,11 @@ consumer (`cmd/consumer`).
 |  8. commit offset                                                  |
 +--------------------------------------------------------------------+
 
+ DELETE /todos/{id} on the owning API
+   -> look up locally -> publish TodoDeleted{id,deleted_at} to todos.deleted
+   -> remove locally -> 204
+ Consumer -> DELETE by id in Postgres -> Redis DEL -> commit offset
+
  client
    |  GET /todos/durable
    v
@@ -61,7 +66,7 @@ make db-migrate up
 | Service | Role | Local port | Required by |
 |---|---|---|---|
 | Postgres 16 | Durable todos (`pgstore`) | 5433 | consumer; API for `/todos/durable` |
-| Kafka 3.8 (KRaft) | `todos.created` events | 9094 | consumer; API publishes when set |
+| Kafka 3.8 (KRaft) | `todos.created` and `todos.deleted` events | 9094 | consumer; API publishes when set |
 | Redis 7.4 | Idempotency keys, durable-list cache | 6380 | API and consumer |
 
 ## Configuration
@@ -74,6 +79,15 @@ make db-migrate up
 | `KAFKA_TOPIC` | API, consumer | `todos.created` |
 | `PORT` | API | `8080` |
 
+Both processes use `todos.deleted` alongside the default `todos.created`.
+A custom `KAFKA_TOPIC` such as `team` selects `team` and `team.deleted`.
+Without `KAFKA_BROKERS`, the API keeps creates and deletes local.
+
+Upgrade all consumers before deploying the new API. Older APIs delete only
+locally. Kafka provides no ordering across these topics. Wait for a create
+to appear in the durable list before deleting it. An early delete or a late
+create replay can leave the row present.
+
 ## Endpoints
 
 | Method and path | Behaviour |
@@ -82,7 +96,8 @@ make db-migrate up
 | `GET /todos/{id}` | Separate in-memory item lookup; `done` query parameters do not apply collection filtering or validation |
 | `GET /todos/summary` | Synchronous counts of this API process's in-memory todos; not a durable or cluster-wide aggregate |
 | `POST /todos` | Publish `todos.created`; optional `Idempotency-Key` header (max 255 chars); body max 1 MiB (413), title max 500 characters (400) |
-| `PUT`, `PATCH`, `DELETE /todos/{id}` | In-memory todos only; PUT and PATCH body max 1 MiB (413), title max 500 characters (400) |
+| `DELETE /todos/{id}` | Empty ID returns 400. A local miss returns 404 without publishing. Publish failure or timeout (10 s cap) returns 502 and keeps the local todo. Success returns 204 before durable deletion is guaranteed. |
+| `PUT`, `PATCH /todos/{id}` | In-memory todos only; PUT and PATCH body max 1 MiB (413), title max 500 characters (400) |
 | `GET /todos/durable` | Unchanged Postgres-backed collection (JSON keys `id`, `title`, `done`, `created_at`), oldest `created_at` first (stamped by the API, not the consumer), cached in Redis for 30s; optional `done=true\|false` and `limit` (positive integer: the first N rows after `done`; anything else returns 400); its behavior is separate from the in-memory `/todos` filter |
 
 `GET /todos/summary` returns integer `total`, `done`, and `open` counts from

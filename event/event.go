@@ -29,3 +29,22 @@ func (e TodoCreated) Valid() bool {
 
 // TodosCreatedTopic is the Kafka topic TodoCreated events are published to.
 const TodosCreatedTopic = "todos.created"
+
+type TodoDeleted struct {
+	ID        string    `json:"id"`
+	DeletedAt time.Time `json:"deleted_at"`
+}
+
+func (e TodoDeleted) Valid() bool {
+	return strings.TrimSpace(e.ID) != "" && !e.DeletedAt.IsZero()
+}
+
+const TodosDeletedTopic = "todos.deleted"
+
+// Topics isolates delete events when deployments override the create topic.
+func Topics(override string) (created, deleted string) {
+	if override == "" || override == TodosCreatedTopic {
+		return TodosCreatedTopic, TodosDeletedTopic
+	}
+	return override, override + ".deleted"
+}

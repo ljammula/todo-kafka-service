@@ -7,6 +7,7 @@
 package pgstore
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"time"
@@ -114,10 +115,18 @@ func (s *Store) Update(id, title string, done bool) (Todo, bool, error) {
 }
 
 func (s *Store) Delete(id string) (bool, error) {
-	res, err := s.db.Exec(`DELETE FROM todos WHERE id = $1`, id)
+	return s.DeleteContext(context.Background(), id)
+}
+
+// DeleteContext treats an already absent row as a successful replay.
+func (s *Store) DeleteContext(ctx context.Context, id string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM todos WHERE id = $1`, id)
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("delete todo: %w", err)
 	}
 	n, err := res.RowsAffected()
-	return n > 0, err
+	if err != nil {
+		return false, fmt.Errorf("count deleted todos: %w", err)
+	}
+	return n > 0, nil
 }

@@ -17,6 +17,9 @@ import (
 // fakeWorld is a message source and todo store that record every call in
 // one ordered log, so tests can assert what happened in what order.
 type fakeWorld struct {
+	t         *testing.T
+	deleteErr error
+	absent    bool
 	queue     []kafka.Message
 	failures  map[string]int // todo ID -> remaining save failures
 	log       []string
@@ -35,8 +38,14 @@ func (w *fakeWorld) FetchMessage(context.Context) (kafka.Message, error) {
 	return m, nil
 }
 
-func (w *fakeWorld) CommitMessages(_ context.Context, msgs ...kafka.Message) error {
+func (w *fakeWorld) CommitMessages(ctx context.Context, msgs ...kafka.Message) error {
 	for _, m := range msgs {
+		if w.t != nil && string(m.Key) == "D" {
+			if m.Topic != "team.deleted" || m.Offset != 42 {
+				w.t.Error("committed wrong record")
+			}
+			checkDeadline(w.t, ctx, 5*time.Second)
+		}
 		w.log = append(w.log, "commit "+string(m.Key))
 		w.commits = append(w.commits, string(m.Key))
 	}
@@ -61,13 +70,15 @@ func todoMsg(t *testing.T, id string) kafka.Message {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return kafka.Message{Key: []byte(id), Value: v}
+	return kafka.Message{Topic: event.TodosCreatedTopic, Key: []byte(id), Value: v}
 }
 
 func newConsumer(w *fakeWorld, invalidations *int) *consumer {
 	return &consumer{
-		src:   w,
-		store: w,
+		created: event.TodosCreatedTopic,
+		deleted: event.TodosDeletedTopic,
+		src:     w,
+		store:   w,
 		invalidate: func(context.Context) error {
 			if invalidations != nil {
 				*invalidations++
@@ -147,7 +158,7 @@ func TestRunCancelledDuringBackoff(t *testing.T) {
 
 func TestRunSkipsMalformedMessage(t *testing.T) {
 	w := &fakeWorld{}
-	w.queue = []kafka.Message{{Key: []byte("bad"), Value: []byte("{not json")}, todoMsg(t, "A")}
+	w.queue = []kafka.Message{{Topic: event.TodosCreatedTopic, Key: []byte("bad"), Value: []byte("{not json")}, todoMsg(t, "A")}
 
 	runToEOF(t, newConsumer(w, nil))
 
@@ -170,7 +181,7 @@ func TestRunSkipsInvalidEvent(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := &fakeWorld{}
-			w.queue = []kafka.Message{{Key: []byte("bad"), Value: []byte(tc.raw)}, todoMsg(t, "B")}
+			w.queue = []kafka.Message{{Topic: event.TodosCreatedTopic, Key: []byte("bad"), Value: []byte(tc.raw)}, todoMsg(t, "B")}
 			var invalidations int
 
 			runToEOF(t, newConsumer(w, &invalidations))
@@ -247,6 +258,77 @@ func TestBackoffDelay(t *testing.T) {
 		t.Run(fmt.Sprint(tc.attempt), func(t *testing.T) {
 			if got := backoffDelay(tc.attempt, base, max); got != tc.want {
 				t.Errorf("backoffDelay(%d) = %v, want %v", tc.attempt, got, tc.want)
+			}
+		})
+	}
+}
+
+func checkDeadline(t *testing.T, ctx context.Context, limit time.Duration) {
+	t.Helper()
+	if d, ok := ctx.Deadline(); !ok || time.Until(d) > limit || ctx.Err() != nil {
+		t.Errorf("want live context capped at %s, got %v", limit, ctx)
+	}
+}
+
+func (w *fakeWorld) DeleteContext(ctx context.Context, id string) (bool, error) {
+	checkDeadline(w.t, ctx, 2*time.Second)
+	w.log = append(w.log, "delete "+id)
+	if err := w.deleteErr; err != nil {
+		w.deleteErr = nil
+		if w.onFail != nil {
+			w.onFail()
+		}
+		return false, err
+	}
+	return !w.absent, nil
+}
+
+func TestRunDelete(t *testing.T) {
+	const valid = `{"id":"A","deleted_at":"2025-01-01T00:00:00Z"}`
+	const done = " invalidate commit D fetch B store B invalidate commit B]"
+	const skip = "[fetch D commit D fetch B store B invalidate commit B]"
+	for _, tc := range []struct {
+		name, body                string
+		fail                      error
+		absent, cancel, cacheFail bool
+		commitErr                 error
+		want                      string
+	}{
+		{name: "present", body: valid, want: "[fetch D delete A" + done},
+		{name: "absent", body: valid, absent: true, want: "[fetch D delete A" + done},
+		{name: "retry", body: valid, fail: errors.New("SQL"), want: "[fetch D delete A delete A" + done},
+		{name: "timeout", body: valid, fail: context.DeadlineExceeded, want: "[fetch D delete A delete A" + done},
+		{name: "cancel", body: valid, fail: errors.New("SQL"), cancel: true, want: "[fetch D delete A]"},
+		{name: "cache and commit", body: valid, cacheFail: true, commitErr: errors.New("broker"), want: "[fetch D delete A" + done},
+		{name: "commit timeout", body: valid, commitErr: context.DeadlineExceeded, want: "[fetch D delete A" + done},
+		{name: "malformed", body: "{", want: skip},
+		{name: "invalid time", body: `{"id":"A","deleted_at":"bad"}`, want: skip},
+		{name: "missing time", body: `{"id":"A","title":"wrong topic"}`, want: skip},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			create := todoMsg(t, "B")
+			create.Topic = "team"
+			w := &fakeWorld{t: t, absent: tc.absent, deleteErr: tc.fail, commitErr: tc.commitErr}
+			w.queue = []kafka.Message{{Topic: "team.deleted", Offset: 42, Key: []byte("D"), Value: []byte(tc.body)}, create}
+			c := newConsumer(w, nil)
+			c.created, c.deleted = event.Topics("team")
+			c.invalidate = func(context.Context) error {
+				w.log = append(w.log, "invalidate")
+				if tc.cacheFail {
+					return errors.New("cache")
+				}
+				return nil
+			}
+			wantErr := io.EOF
+			if tc.cancel {
+				w.onFail = cancel
+				c.base, c.max = time.Hour, time.Hour
+				wantErr = context.Canceled
+			}
+			if err := c.Run(ctx); !errors.Is(err, wantErr) || fmt.Sprint(w.log) != tc.want {
+				t.Fatalf("got %v, %v want %s, %v", w.log, err, tc.want, wantErr)
 			}
 		})
 	}

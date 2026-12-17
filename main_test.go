@@ -92,7 +92,8 @@ func TestHealthzRoute(t *testing.T) {
 }
 
 type recordingPublisher struct {
-	events []event.TodoCreated
+	onDelete func(context.Context, event.TodoDeleted) error
+	events   []event.TodoCreated
 }
 
 func (p *recordingPublisher) Publish(_ context.Context, evt event.TodoCreated) error {
@@ -1149,6 +1150,64 @@ func TestTodosDurableRawKeys(t *testing.T) {
 			}
 			if _, err := time.Parse(time.RFC3339, ts); err != nil {
 				t.Fatalf("created_at %q is not RFC 3339: %v", ts, err)
+			}
+		})
+	}
+}
+
+func (p *recordingPublisher) PublishDeleted(ctx context.Context, evt event.TodoDeleted) error {
+	return p.onDelete(ctx, evt)
+}
+
+func TestPublishDelete(t *testing.T) {
+	for _, tc := range []struct {
+		name, path         string
+		fail               error
+		overlap            bool
+		status, calls, get int
+	}{
+		{"success", "/a", nil, false, 204, 1, 404},
+		{"broker", "/a", errors.New("private"), false, 502, 1, 200},
+		{"deadline", "/a", context.DeadlineExceeded, false, 502, 1, 200},
+		{"empty", "/", nil, false, 400, 0, 200},
+		{"unknown", "/b", nil, false, 404, 0, 200},
+		{"overlap", "/a", nil, true, 404, 2, 404},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestServer()
+			s.todos.AddWithID("a", "todo")
+			w := httptest.NewRecorder()
+			w.Code = 0
+			calls := 0
+			start := time.Now()
+			s.publisher = &recordingPublisher{onDelete: func(ctx context.Context, evt event.TodoDeleted) error {
+				calls++
+				if w.Code != 0 || handler(s, "/a", "GET", "").Code != 200 {
+					t.Fatal("response or removal before publish")
+				}
+				if evt.ID != "a" || evt.DeletedAt.Location() != time.UTC || evt.DeletedAt.Before(start) || evt.DeletedAt.After(time.Now()) {
+					t.Fatalf("unexpected event %+v", evt)
+				}
+				if d, ok := ctx.Deadline(); !ok || d.Before(start.Add(10*time.Second)) || d.After(time.Now().Add(10*time.Second)) {
+					t.Fatalf("deadline %v", d)
+				}
+				if tc.overlap && calls == 1 && handler(s, "/a", "DELETE", "").Code != 204 {
+					t.Fatal("overlapping delete did not succeed")
+				}
+				return tc.fail
+			}}
+			s.handleTodos(w, httptest.NewRequest("DELETE", "/todos"+tc.path, nil))
+			if w.Code != tc.status || w.Body.Len() != 0 {
+				t.Fatalf("response %d %q", w.Code, w.Body)
+			}
+			if got := handler(s, "/a", "GET", "").Code; got != tc.get {
+				t.Fatalf("GET %d", got)
+			}
+			if tc.get == 404 && handler(s, "/a", "DELETE", "").Code != 404 {
+				t.Fatal("repeat should miss")
+			}
+			if calls != tc.calls {
+				t.Fatalf("published %d, want %d", calls, tc.calls)
 			}
 		})
 	}
