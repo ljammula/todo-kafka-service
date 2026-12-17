@@ -54,19 +54,30 @@ func (s *Store) Close() error { return s.db.Close() }
 func (s *Store) List() ([]Todo, error) {
 	rows, err := s.db.Query(`SELECT id, title, done, created_at FROM todos ORDER BY created_at, id`)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("query todos: %w", err)
 	}
+	todos, err := scanTodos(rows)
+	if err != nil {
+		return nil, fmt.Errorf("list todos: %w", err)
+	}
+	return todos, nil
+}
+
+func scanTodos(rows *sql.Rows) ([]Todo, error) {
 	defer rows.Close()
 
 	out := []Todo{}
 	for rows.Next() {
 		var t Todo
 		if err := rows.Scan(&t.ID, &t.Title, &t.Done, &t.CreatedAt); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("scan todo: %w", err)
 		}
 		out = append(out, t)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate todos: %w", err)
+	}
+	return out, nil
 }
 
 // AddWithID inserts a todo under an id the caller already generated (the
@@ -129,4 +140,46 @@ func (s *Store) DeleteContext(ctx context.Context, id string) (bool, error) {
 		return false, fmt.Errorf("count deleted todos: %w", err)
 	}
 	return n > 0, nil
+}
+
+type Position struct {
+	CreatedAt time.Time
+	ID        string
+}
+
+type PageRequest struct {
+	Limit int
+	Done  *bool
+	After *Position
+}
+
+// ListPage reads one extra row to distinguish a full final page from a
+// page with a continuation. The caller validates Limit before querying.
+func (s *Store) ListPage(ctx context.Context, req PageRequest) ([]Todo, *Position, error) {
+	if req.Limit < 1 {
+		return nil, nil, fmt.Errorf("query todo page: limit must be positive")
+	}
+	const filtered = `SELECT id, title, done, created_at FROM todos
+		WHERE ($1::boolean IS NULL OR done = $1)`
+	const ordered = ` ORDER BY created_at, id LIMIT $2`
+	var rows *sql.Rows
+	var err error
+	if after := req.After; after != nil {
+		rows, err = s.db.QueryContext(ctx, filtered+` AND (created_at, id) > ($3, $4)`+ordered,
+			req.Done, req.Limit+1, after.CreatedAt, after.ID)
+	} else {
+		rows, err = s.db.QueryContext(ctx, filtered+ordered, req.Done, req.Limit+1)
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("query todo page: %w", err)
+	}
+	todos, err := scanTodos(rows)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read todo page: %w", err)
+	}
+	if len(todos) <= req.Limit {
+		return todos, nil, nil
+	}
+	last := todos[req.Limit-1]
+	return todos[:req.Limit], &Position{CreatedAt: last.CreatedAt, ID: last.ID}, nil
 }
