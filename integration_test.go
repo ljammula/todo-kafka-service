@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -104,7 +105,7 @@ func TestDurableStoreRoundTrip(t *testing.T) {
 	t.Fatalf("round-tripped todo %s not found in List(): %+v", id, todos)
 }
 
-// TestKafkaPublisherRoundTrip publishes one event through the real
+// TestKafkaPublisherRoundTrip publishes both events through the real
 // KafkaPublisher -- the same type main.go wires in as EventPublisher when
 // KAFKA_BROKERS is set -- and reads it back with a plain Kafka reader,
 // exercising the real seam rather than the noopPublisher unit tests use.
@@ -160,6 +161,29 @@ func TestKafkaPublisherRoundTrip(t *testing.T) {
 	if got.ID != want.ID || got.Title != want.Title || !got.CreatedAt.Equal(want.CreatedAt) {
 		t.Fatalf("round-tripped event mismatch: want %+v got %+v", want, got)
 	}
+	if string(msg.Key) != want.ID || msg.Topic != topic {
+		t.Fatalf("create routing %q %q", msg.Topic, msg.Key)
+	}
+	deletion := event.TodoDeleted{ID: want.ID, DeletedAt: time.Now().UTC()}
+	deleteCtx, stop := context.WithTimeout(t.Context(), 20*time.Second)
+	defer stop()
+	if err := pub.PublishDeleted(deleteCtx, deletion); err != nil {
+		t.Fatal(err)
+	}
+	deleted := kafka.NewReader(kafka.ReaderConfig{Brokers: brokers, Topic: topic + ".deleted"})
+	defer deleted.Close()
+	record, err := deleted.FetchMessage(deleteCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotDelete event.TodoDeleted
+	if err := json.Unmarshal(record.Value, &gotDelete); err != nil {
+		t.Fatal(err)
+	}
+	if string(record.Key) != want.ID || gotDelete != deletion {
+		t.Fatalf("delete key %q event %+v", record.Key, gotDelete)
+	}
+
 }
 
 // TestDurableStatsHTTPThroughListCache verifies the stats endpoint uses the
@@ -471,6 +495,17 @@ func TestDurableListCacheReadThroughAndInvalidate(t *testing.T) {
 	if err != nil || !contains(todos, second) {
 		t.Fatalf("List after invalidation: err=%v, want %s in %+v", err, second, todos)
 	}
+	if ok, err := ds.DeleteContext(ctx, first); err != nil || !ok {
+		t.Fatalf("delete %v %v", ok, err)
+	}
+	if err := cache.InvalidateDurableList(ctx, rdb); err != nil {
+		t.Fatal(err)
+	}
+	todos, err = lister.List()
+	if err != nil || contains(todos, first) || !contains(todos, second) {
+		t.Fatalf("post-delete list %v %v", todos, err)
+	}
+
 }
 
 // TestListCacheHealsUndecodableValue sets the durable list key to a value
@@ -580,5 +615,59 @@ func TestDurableListCacheRefreshesPreTagEntry(t *testing.T) {
 	again, err := lister.List()
 	if err != nil || len(again) != len(todos) {
 		t.Fatalf("cache hit differs: err=%v %d vs %d", err, len(again), len(todos))
+	}
+}
+
+func TestDurableDelete(t *testing.T) {
+	ds, err := pgstore.New(requireEnv(t, "TODO_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ds.Close()
+	id := fmt.Sprintf("delete-%d", time.Now().UnixNano())
+	for _, key := range []string{id, id + "keep"} {
+		if err := ds.AddWithID(key, "test", time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if _, err := ds.Delete(key); err != nil {
+				t.Errorf("cleanup: %v", err)
+			}
+		}()
+	}
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, tc := range []struct {
+		name  string
+		ctx   context.Context
+		found bool
+		err   error
+	}{
+		{"cancelled", cancelled, false, context.Canceled},
+		{"present", t.Context(), true, nil},
+		{"replay", t.Context(), false, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			found, err := ds.DeleteContext(tc.ctx, id)
+			if found != tc.found || !errors.Is(err, tc.err) {
+				t.Fatalf("DeleteContext = %v, %v", found, err)
+			}
+		})
+	}
+	rows, err := ds.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept := false
+	for _, row := range rows {
+		if row.ID == id {
+			t.Fatal("deleted row still present")
+		}
+		if row.ID == id+"keep" {
+			kept = true
+		}
+	}
+	if !kept {
+		t.Fatal("unrelated row missing")
 	}
 }

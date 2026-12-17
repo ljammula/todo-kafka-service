@@ -18,25 +18,34 @@ import (
 // a Kafka producer against the broker docker-compose.yml's own "kafka"
 // service runs.
 type KafkaPublisher struct {
-	writer  *kafka.Writer
-	brokers []string
-	topic   string
+	writer           *kafka.Writer
+	brokers          []string
+	created, deleted string
 }
 
 func NewKafkaPublisher(brokers []string, topic string) *KafkaPublisher {
+	created, deleted := event.Topics(topic)
 	return &KafkaPublisher{
 		writer: &kafka.Writer{
 			Addr:         kafka.TCP(brokers...),
-			Topic:        topic,
 			Balancer:     &kafka.LeastBytes{},
 			RequiredAcks: kafka.RequireOne,
 		},
 		brokers: brokers,
-		topic:   topic,
+		created: created,
+		deleted: deleted,
 	}
 }
 
-// Publish creates the topic on demand: the writer never creates topics,
+func (p *KafkaPublisher) Publish(ctx context.Context, evt event.TodoCreated) error {
+	return p.send(ctx, p.created, evt.ID, evt)
+}
+
+func (p *KafkaPublisher) PublishDeleted(ctx context.Context, evt event.TodoDeleted) error {
+	return p.send(ctx, p.deleted, evt.ID, evt)
+}
+
+// send creates the topic on demand: the writer never creates topics,
 // so on a fresh broker the first write fails with UnknownTopicOrPartition
 // until something else (cmd/consumer joining its group) happens to create
 // it -- an API started first rejected every POST. The writer's
@@ -48,30 +57,29 @@ func NewKafkaPublisher(brokers []string, topic string) *KafkaPublisher {
 // writer's transport caches cluster metadata (6s by default), so it keeps
 // reporting the topic unknown until that cache refreshes. Only the first
 // publish to a fresh broker pays this.
-func (p *KafkaPublisher) Publish(ctx context.Context, evt event.TodoCreated) error {
+func (p *KafkaPublisher) send(ctx context.Context, topic, id string, evt any) error {
 	body, err := json.Marshal(evt)
 	if err != nil {
-		return err
+		return fmt.Errorf("encode event: %w", err)
 	}
-	// Keyed by id so any future partitioning still routes every event for
-	// one todo through the same partition, preserving per-todo ordering.
-	msg := kafka.Message{Key: []byte(evt.ID), Value: body}
-	err = p.writer.WriteMessages(ctx, msg)
-	if !isUnknownTopic(err) {
-		return err
-	}
-	if cerr := createTopic(ctx, p.brokers, p.topic); cerr != nil {
-		return fmt.Errorf("%w (creating topic %q: %v)", err, p.topic, cerr)
-	}
-	for {
+	msg := kafka.Message{Topic: topic, Key: []byte(id), Value: body}
+	for attempt := 0; ; attempt++ {
+		err := p.writer.WriteMessages(ctx, msg)
+		if err == nil {
+			return nil
+		}
+		if !isUnknownTopic(err) {
+			return fmt.Errorf("write event: %w", err)
+		}
+		if attempt == 0 {
+			if err := createTopic(ctx, p.brokers, topic); err != nil {
+				return fmt.Errorf("create topic: %w", err)
+			}
+		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("%w (topic %q created, not yet visible: %v)", err, p.topic, ctx.Err())
+			return fmt.Errorf("wait for topic metadata: %w", ctx.Err())
 		case <-time.After(250 * time.Millisecond):
-		}
-		err = p.writer.WriteMessages(ctx, msg)
-		if !isUnknownTopic(err) {
-			return err
 		}
 	}
 }

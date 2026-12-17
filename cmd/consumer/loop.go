@@ -19,6 +19,7 @@ type messageSource interface {
 }
 
 type todoStore interface {
+	DeleteContext(context.Context, string) (bool, error)
 	AddWithID(id, title string, createdAt time.Time) error
 }
 
@@ -27,14 +28,15 @@ var (
 	_ todoStore     = (*pgstore.Store)(nil)
 )
 
-// consumer materializes TodoCreated events into the store. A message that
+// consumer materializes todo events into the store. A message that
 // cannot be saved is retried in place (capped backoff): a Kafka group
 // offset is a high-water mark, so moving on would lose it for good.
 type consumer struct {
-	src        messageSource
-	store      todoStore
-	invalidate func(context.Context) error
-	base, max  time.Duration // backoff between failed saves
+	created, deleted string
+	src              messageSource
+	store            todoStore
+	invalidate       func(context.Context) error
+	base, max        time.Duration // backoff between failed saves
 }
 
 // Run handles messages until fetching fails or ctx ends.
@@ -45,7 +47,7 @@ func (c *consumer) Run(ctx context.Context) error {
 			return fmt.Errorf("fetch message: %w", err)
 		}
 		if err := c.handle(ctx, msg); err != nil {
-			return err
+			return fmt.Errorf("handle message: %w", err)
 		}
 	}
 }
@@ -53,58 +55,77 @@ func (c *consumer) Run(ctx context.Context) error {
 // handle returns an error only when ctx ends while a save is being retried;
 // skipped-message, cache and commit failures are logged.
 func (c *consumer) handle(ctx context.Context, msg kafka.Message) error {
-	var evt event.TodoCreated
-	if err := json.Unmarshal(msg.Value, &evt); err != nil {
-		// A malformed message can never become well-formed by
-		// redelivery -- commit past it rather than retrying forever.
-		c.skip(ctx, msg, fmt.Sprintf("malformed (%v)", err))
-		return nil
+	write, reason := c.decode(msg)
+	if reason != "" {
+		log.Printf("skip %s message at offset %d", reason, msg.Offset)
+	} else {
+		if err := c.persist(ctx, write); err != nil {
+			return fmt.Errorf("persist offset %d: %w", msg.Offset, err)
+		}
+		// Redis TTL bounds staleness even when eviction fails.
+		if err := c.invalidate(ctx); err != nil {
+			log.Printf("invalidate durable list at offset %d: %v", msg.Offset, err)
+		}
 	}
-	if !evt.Valid() {
-		// Same reasoning: an empty id or blank title will not improve.
-		c.skip(ctx, msg, "invalid")
-		return nil
+	if msg.Topic == c.deleted {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
 	}
-
-	if err := c.persist(ctx, evt); err != nil {
-		return err
-	}
-
-	// Logged, not retried: the row is already durable, and the
-	// cache's own TTL bounds how long GET /todos/durable can miss it.
-	if err := c.invalidate(ctx); err != nil {
-		log.Printf("invalidate durable list cache after todo %s: %v", evt.ID, err)
-	}
-
 	if err := c.src.CommitMessages(ctx, msg); err != nil {
-		log.Printf("commit offset for todo %s: %v", evt.ID, err)
-		return nil
+		log.Printf("commit offset %d: %v", msg.Offset, err)
 	}
-	log.Printf("persisted todo %s (%q)", evt.ID, evt.Title)
 	return nil
 }
 
-// skip logs and commits past a message that must not be saved. The body is
-// not logged.
-func (c *consumer) skip(ctx context.Context, msg kafka.Message, reason string) {
-	log.Printf("skip %s message at offset %d", reason, msg.Offset)
-	if err := c.src.CommitMessages(ctx, msg); err != nil {
-		log.Printf("commit skipped message at offset %d: %v", msg.Offset, err)
+// Decode once so every retry applies the same validated operation.
+func (c *consumer) decode(msg kafka.Message) (func(context.Context) error, string) {
+	switch msg.Topic {
+	case c.deleted:
+		var evt event.TodoDeleted
+		if err := json.Unmarshal(msg.Value, &evt); err != nil {
+			return nil, "malformed"
+		}
+		if !evt.Valid() {
+			return nil, "invalid"
+		}
+		return func(ctx context.Context) error {
+			attempt, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			if _, err := c.store.DeleteContext(attempt, evt.ID); err != nil {
+				return fmt.Errorf("delete todo: %w", err)
+			}
+			return nil
+		}, ""
+	case c.created:
+		var evt event.TodoCreated
+		if err := json.Unmarshal(msg.Value, &evt); err != nil {
+			return nil, "malformed"
+		}
+		if !evt.Valid() {
+			return nil, "invalid"
+		}
+		return func(context.Context) error {
+			if err := c.store.AddWithID(evt.ID, evt.Title, evt.CreatedAt); err != nil {
+				return fmt.Errorf("insert todo: %w", err)
+			}
+			return nil
+		}, ""
+	default:
+		return nil, "unexpected topic"
 	}
 }
 
-// persist saves evt, retrying until it succeeds or ctx ends. Retrying is
-// safe because AddWithID is idempotent (ON CONFLICT DO NOTHING).
-func (c *consumer) persist(ctx context.Context, evt event.TodoCreated) error {
+func (c *consumer) persist(ctx context.Context, write func(context.Context) error) error {
 	for attempt := 0; ; attempt++ {
-		err := c.store.AddWithID(evt.ID, evt.Title, evt.CreatedAt)
+		err := write(ctx)
 		if err == nil {
 			return nil
 		}
 		delay := backoffDelay(attempt, c.base, c.max)
-		log.Printf("persist todo %s: %v -- retrying in %s", evt.ID, err, delay)
+		log.Printf("persist todo failed, retrying in %s", delay)
 		if err := wait(ctx, delay); err != nil {
-			return fmt.Errorf("persist todo %s: %w", evt.ID, err)
+			return fmt.Errorf("wait for retry: %w", err)
 		}
 	}
 }

@@ -6,18 +6,14 @@ import (
 	"todo-service/event"
 )
 
-// EventPublisher is the seam between handleTodos' POST case and the real
-// Kafka producer, so main_test.go's unit tests never need a live broker --
-// the same injectable-dependency shape this repo's own reason for existing
-// (as a software-factory fixture) already uses throughout, e.g.
-// software-factory's queueRunner.
+// EventPublisher queues todo changes before the API applies them locally.
 type EventPublisher interface {
+	PublishDeleted(ctx context.Context, evt event.TodoDeleted) error
 	Publish(ctx context.Context, evt event.TodoCreated) error
 }
 
-// noopPublisher is the server's publisher when KAFKA_BROKERS is unset, so a
-// run without Kafka behaves exactly as before Kafka was added.
-
+// noopPublisher keeps writes local when KAFKA_BROKERS is unset.
 type noopPublisher struct{}
 
-func (noopPublisher) Publish(context.Context, event.TodoCreated) error { return nil }
+func (noopPublisher) Publish(context.Context, event.TodoCreated) error        { return nil }
+func (noopPublisher) PublishDeleted(context.Context, event.TodoDeleted) error { return nil }

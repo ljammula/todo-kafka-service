@@ -307,12 +307,7 @@ func (s *server) handleTodos(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if s.todos.Delete(path) {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		w.WriteHeader(http.StatusNotFound)
-		return
+		s.handleDelete(w, r, path)
 
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -615,14 +610,10 @@ func main() {
 	// KAFKA_BROKERS is set -- so running this binary with no Kafka
 	// configured behaves exactly as it did before Kafka was added.
 	if brokers := os.Getenv("KAFKA_BROKERS"); brokers != "" {
-		topic := os.Getenv("KAFKA_TOPIC")
-		if topic == "" {
-			topic = event.TodosCreatedTopic
-		}
-		kp := NewKafkaPublisher(strings.Split(brokers, ","), topic)
+		kp := NewKafkaPublisher(strings.Split(brokers, ","), os.Getenv("KAFKA_TOPIC"))
 		defer kp.Close()
 		srv.publisher = kp
-		log.Printf("publishing %s to kafka brokers %s, topic %q", event.TodosCreatedTopic, brokers, topic)
+		log.Print("publishing to Kafka create and delete topics")
 	}
 
 	// srv.durable stays nil (see DurableLister above) unless
@@ -649,5 +640,19 @@ func main() {
 	fmt.Printf("listening on :%s\n", port)
 	if err := http.ListenAndServe(":"+port, nil); err != nil {
 		log.Fatalf("listen on :%s: %v", port, err)
+	}
+}
+
+func (s *server) handleDelete(w http.ResponseWriter, r *http.Request, id string) {
+	d := deleteService{todos: s.todos, publisher: s.publisher}
+	found, err := d.delete(r.Context(), id)
+	switch {
+	case err != nil:
+		log.Printf("delete todo: %v", err)
+		w.WriteHeader(http.StatusBadGateway)
+	case !found:
+		w.WriteHeader(http.StatusNotFound)
+	default:
+		w.WriteHeader(http.StatusNoContent)
 	}
 }

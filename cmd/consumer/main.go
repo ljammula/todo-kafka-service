@@ -1,6 +1,4 @@
-// Command consumer reads TodoCreated events off Kafka and materializes
-// them into Postgres -- the worker half of POST /todos -> Kafka ->
-// Postgres -- then invalidates the API's Redis cache of the durable list.
+// Command consumer applies todo creates and deletes to Postgres and evicts the cached list.
 // Run alongside the API and the docker-compose kafka/postgres/redis
 // services; see the repo's own Makefile "verify" target.
 package main
@@ -21,7 +19,7 @@ import (
 
 func main() {
 	brokers := strings.Split(getenv("KAFKA_BROKERS", "localhost:9094"), ",")
-	topic := getenv("KAFKA_TOPIC", event.TodosCreatedTopic)
+	created, deleted := event.Topics(os.Getenv("KAFKA_TOPIC"))
 	dsn := os.Getenv("TODO_DATABASE_URL")
 	if dsn == "" {
 		log.Fatal("TODO_DATABASE_URL is required (e.g. postgres://todo:todo@localhost:5433/todo?sslmode=disable)")
@@ -44,9 +42,9 @@ func main() {
 	defer store.Close()
 
 	reader := kafka.NewReader(kafka.ReaderConfig{
-		Brokers: brokers,
-		Topic:   topic,
-		GroupID: "todo-consumer",
+		Brokers:     brokers,
+		GroupTopics: []string{created, deleted},
+		GroupID:     "todo-consumer",
 		// Without this, a consumer that joins the group before the topic
 		// exists (created on the API's first publish, since nothing
 		// here creates it up front) can stabilize its group generation
@@ -57,11 +55,13 @@ func main() {
 	})
 	defer reader.Close()
 
-	log.Printf("todo-consumer: reading topic %q from %v, writing to postgres", topic, brokers)
+	log.Print("todo-consumer: reading create and delete events, writing to postgres")
 
 	c := &consumer{
-		src:   reader,
-		store: store,
+		created: created,
+		deleted: deleted,
+		src:     reader,
+		store:   store,
 		invalidate: func(ctx context.Context) error {
 			return cache.InvalidateDurableList(ctx, rdb)
 		},
