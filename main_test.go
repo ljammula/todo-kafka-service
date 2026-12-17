@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -614,13 +615,32 @@ type fakeDurable struct {
 
 func (f fakeDurable) List() ([]pgstore.Todo, error) { return f.todos, f.err }
 
-type countingDurable struct {
-	calls int
+func (f fakeDurable) ListPage(_ context.Context, req pgstore.PageRequest) ([]pgstore.Todo, *pgstore.Position, error) {
+	rows := []pgstore.Todo{}
+	for _, row := range f.todos {
+		if req.Done != nil && row.Done != *req.Done {
+			continue
+		}
+		if len(rows) == req.Limit {
+			last := rows[len(rows)-1]
+			return rows, &pgstore.Position{CreatedAt: last.CreatedAt, ID: last.ID}, f.err
+		}
+		rows = append(rows, row)
+	}
+	return rows, nil, f.err
 }
 
-func (f *countingDurable) List() ([]pgstore.Todo, error) {
+type countingDurable struct {
+	fakeDurable
+	calls int
+	req   pgstore.PageRequest
+	ctx   context.Context
+}
+
+func (f *countingDurable) ListPage(ctx context.Context, req pgstore.PageRequest) ([]pgstore.Todo, *pgstore.Position, error) {
 	f.calls++
-	return nil, nil
+	f.req, f.ctx = req, ctx
+	return f.fakeDurable.ListPage(ctx, req)
 }
 
 func durableRequest(s *server, method, target string) *httptest.ResponseRecorder {
@@ -632,7 +652,7 @@ func durableRequest(s *server, method, target string) *httptest.ResponseRecorder
 
 func TestTodosDurableFilters(t *testing.T) {
 	s := newTestServer()
-	s.durable = fakeDurable{todos: []pgstore.Todo{
+	s.pager = fakeDurable{todos: []pgstore.Todo{
 		{ID: "first", Title: "open", Done: false},
 		{ID: "second", Title: "closed", Done: true},
 		{ID: "third", Title: "also closed", Done: true},
@@ -667,7 +687,7 @@ func TestTodosDurableFilters(t *testing.T) {
 
 func TestTodosDurableEmptyFilterIsArray(t *testing.T) {
 	s := newTestServer()
-	s.durable = fakeDurable{todos: []pgstore.Todo{{ID: "open"}}}
+	s.pager = fakeDurable{todos: []pgstore.Todo{{ID: "open"}}}
 
 	w := durableRequest(s, http.MethodGet, "/todos/durable?done=true")
 	if w.Code != http.StatusOK || w.Body.String() != "[]\n" {
@@ -676,10 +696,10 @@ func TestTodosDurableEmptyFilterIsArray(t *testing.T) {
 }
 
 func TestTodosDurableRejectsInvalidDoneWithoutReading(t *testing.T) {
-	for _, query := range []string{"?done=", "?done=TRUE", "?done=1", "?done=bogus"} {
+	for _, query := range []string{"?done=", "?done=TRUE", "?done=1", "?done=bogus", "?done=true&done=false"} {
 		lister := &countingDurable{}
 		s := newTestServer()
-		s.durable = lister
+		s.pager = lister
 		w := durableRequest(s, http.MethodGet, "/todos/durable"+query)
 		if w.Code != http.StatusBadRequest {
 			t.Errorf("%s: expected 400, got %d", query, w.Code)
@@ -695,7 +715,7 @@ func TestTodosDurableRejectsInvalidDoneWithoutReading(t *testing.T) {
 
 func TestTodosDurableList(t *testing.T) {
 	s := newTestServer()
-	s.durable = fakeDurable{todos: []pgstore.Todo{{ID: "1", Title: "a"}, {ID: "2", Title: "b", Done: true}}}
+	s.pager = fakeDurable{todos: []pgstore.Todo{{ID: "1", Title: "a"}, {ID: "2", Title: "b", Done: true}}}
 
 	req := httptest.NewRequest(http.MethodGet, "/todos/durable", nil)
 	w := httptest.NewRecorder()
@@ -714,7 +734,7 @@ func TestTodosDurableList(t *testing.T) {
 
 func TestTodosDurableNilStore(t *testing.T) {
 	s := newTestServer()
-	s.durable = nil
+	s.pager = nil
 
 	req := httptest.NewRequest(http.MethodGet, "/todos/durable", nil)
 	w := httptest.NewRecorder()
@@ -726,7 +746,7 @@ func TestTodosDurableNilStore(t *testing.T) {
 
 func TestTodosDurableListError(t *testing.T) {
 	s := newTestServer()
-	s.durable = fakeDurable{err: errors.New("boom")}
+	s.pager = fakeDurable{err: errors.New("boom")}
 
 	req := httptest.NewRequest(http.MethodGet, "/todos/durable", nil)
 	w := httptest.NewRecorder()
@@ -738,12 +758,13 @@ func TestTodosDurableListError(t *testing.T) {
 
 func TestTodosDurableMethodNotAllowed(t *testing.T) {
 	s := newTestServer()
-	s.durable = nil
+	store := &countingDurable{}
+	s.pager = store
 
 	req := httptest.NewRequest(http.MethodPost, "/todos/durable", nil)
 	w := httptest.NewRecorder()
 	s.handleTodosDurable(w, req)
-	if w.Code != http.StatusMethodNotAllowed {
+	if w.Code != http.StatusMethodNotAllowed || store.calls != 0 {
 		t.Fatalf("expected 405, got %d", w.Code)
 	}
 }
@@ -825,7 +846,7 @@ func TestTodosDurableStatsMethodRejectedBeforeRead(t *testing.T) {
 
 func TestDurableRoutes(t *testing.T) {
 	s := newTestServer()
-	s.durable = fakeDurable{todos: []pgstore.Todo{{ID: "1"}}}
+	s.pager = fakeDurable{todos: []pgstore.Todo{{ID: "1"}}}
 	mux := http.NewServeMux()
 	s.registerRoutes(mux)
 	w := httptest.NewRecorder()
@@ -1041,7 +1062,7 @@ func TestBodyAndTitleLimits(t *testing.T) {
 	}
 }
 
-func serveDurableRequest(target string, store DurableLister) *httptest.ResponseRecorder {
+func serveDurableRequest(target string, store DurablePager) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
 	serveDurable(w, httptest.NewRequest(http.MethodGet, target, nil), store)
 	return w
@@ -1083,7 +1104,7 @@ func TestTodosDurableLimit(t *testing.T) {
 }
 
 func TestTodosDurableRejectsInvalidLimitWithoutReading(t *testing.T) {
-	for _, query := range []string{"?limit=0", "?limit=-1", "?limit=x", "?limit=1&limit=2", "?limit="} {
+	for _, query := range []string{"?limit=0", "?limit=-1", "?limit=x", "?limit=1&limit=2", "?limit=", "?limit=101", "?limit=999999999999999999999999"} {
 		t.Run(query, func(t *testing.T) {
 			lister := &countingDurable{}
 			w := serveDurableRequest("/todos/durable"+query, lister)
@@ -1208,6 +1229,95 @@ func TestPublishDelete(t *testing.T) {
 			}
 			if calls != tc.calls {
 				t.Fatalf("published %d, want %d", calls, tc.calls)
+			}
+		})
+	}
+}
+
+func TestDurableInvalidPage(t *testing.T) {
+	const stamp = "2026-04-01T00:00:00Z\n"
+	token := base64.RawURLEncoding.EncodeToString
+	for _, tc := range []struct{ name, query, param string }{
+		{"empty", "after=", "after"},
+		{"repeat", "after=a&after=b", "after"},
+		{"broken escape", "after=%ZZ", "after"},
+		{"limit escape", "limit=%ZZ", "limit"},
+		{"base64", "after=!!!", "after"},
+		{"padding", "after=" + token([]byte(stamp+"abc")) + "=", "after"},
+		{"too long", "after=" + token([]byte(stamp+strings.Repeat("a", 6200))), "after"},
+		{"timestamp", "after=" + token([]byte("bad\nid")), "after"},
+		{"separator", "after=" + token([]byte("2026-04-01T00:00:00Z")), "after"},
+		{"missing id", "after=" + token([]byte(stamp)), "after"},
+		{"nul", "after=" + token([]byte(stamp+"abc\x00")), "after"},
+		{"utf8", "after=" + token([]byte(stamp+"\xff")), "after"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &countingDurable{}
+			w := serveDurableRequest("/todos/durable?"+tc.query, store)
+			if w.Code != 400 || !strings.HasPrefix(w.Body.String(), tc.param) || store.calls != 0 {
+				t.Fatalf("status=%d body=%q reads=%d", w.Code, w.Body, store.calls)
+			}
+		})
+	}
+}
+
+func TestDurablePageFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		code int
+	}{
+		{"deadline", fmt.Errorf("query: %w", context.DeadlineExceeded), 504},
+		{"backend", errors.New("private failure"), 500},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := serveDurableRequest("/todos/durable", fakeDurable{todos: []pgstore.Todo{{ID: "partial"}}, err: tc.err})
+			if w.Code != tc.code || w.Body.Len() != 0 || w.Header().Get("X-Next-Cursor") != "" {
+				t.Fatalf("status=%d body=%q headers=%v", w.Code, w.Body, w.Header())
+			}
+		})
+	}
+}
+
+func TestDurablePageCursor(t *testing.T) {
+	at := time.Date(2026, 1, 1, 1, 2, 3, 456789000, time.UTC)
+	first := pgstore.Todo{ID: "a\nβ", CreatedAt: at}
+	store := fakeDurable{todos: []pgstore.Todo{first, {ID: "b", CreatedAt: at}}}
+	probe := &countingDurable{fakeDurable: store}
+	w := serveDurableRequest("/todos/durable?limit=1&done=false", probe)
+	cursor := w.Header().Get("X-Next-Cursor")
+	if cursor == "" {
+		t.Fatal("missing continuation")
+	}
+	probe.todos = store.todos[1:]
+	w = serveDurableRequest("/todos/durable?limit=100&done=false&after="+cursor, probe)
+	want := pgstore.PageRequest{Limit: 100, Done: new(false), After: &pgstore.Position{CreatedAt: at, ID: first.ID}}
+	if probe.calls != 2 || !reflect.DeepEqual(probe.req, want) {
+		t.Fatalf("calls=%d req=%+v", probe.calls, probe.req)
+	}
+	if deadline, ok := probe.ctx.Deadline(); !ok || time.Until(deadline) > 500*time.Millisecond || probe.ctx.Err() != context.Canceled {
+		t.Fatalf("unexpected page context %v", probe.ctx)
+	}
+	serveDurableRequest("/todos/durable", probe)
+	if probe.req != (pgstore.PageRequest{Limit: 100}) {
+		t.Fatalf("default=%+v", probe.req)
+	}
+	var got []pgstore.Todo
+	if w.Code != 200 || w.Header().Values("X-Next-Cursor") != nil || json.Unmarshal(w.Body.Bytes(), &got) != nil || len(got) != 1 || got[0].ID != "b" {
+		t.Fatalf("status=%d body=%q headers=%v", w.Code, w.Body, w.Header())
+	}
+}
+
+func TestDurableUnusablePosition(t *testing.T) {
+	for _, tc := range []struct{ name, id string }{
+		{"oversize", strings.Repeat("a", 6200)},
+		{"missing", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := fakeDurable{todos: []pgstore.Todo{{ID: tc.id}, {ID: "extra"}}}
+			w := serveDurableRequest("/todos/durable?limit=1", store)
+			if w.Code != 500 || w.Body.Len() != 0 || w.Header().Get("X-Next-Cursor") != "" {
+				t.Fatalf("status=%d, expected failure before page write", w.Code)
 			}
 		})
 	}

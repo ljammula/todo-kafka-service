@@ -37,12 +37,18 @@ consumer (`cmd/consumer`).
  Consumer -> DELETE by id in Postgres -> Redis DEL -> commit offset
 
  client
-   |  GET /todos/durable
+   |  GET /todos/durable?done=false&limit=100&after=<cursor>
+   v
+ API -> Postgres: filter done, seek past cursor, order by created_at, id
+        LIMIT (limit + 1) -> JSON array and X-Next-Cursor if more rows
+
+ client
+   |  GET /todos/durable/stats
    v
  API: Redis GET todos:durable:list          (each Redis call capped at 100ms)
-        hit  -> cached JSON
+        hit  -> count cached rows
         miss -> Postgres SELECT ... ORDER BY created_at, id
-                -> Redis SET todos:durable:list (30s) -> JSON
+                -> Redis SET todos:durable:list (30s) -> count rows
         Redis error -> read Postgres, no write-back
 ```
 
@@ -67,7 +73,7 @@ make db-migrate up
 |---|---|---|---|
 | Postgres 16 | Durable todos (`pgstore`) | 5433 | consumer; API for `/todos/durable` |
 | Kafka 3.8 (KRaft) | `todos.created` and `todos.deleted` events | 9094 | consumer; API publishes when set |
-| Redis 7.4 | Idempotency keys, durable-list cache | 6380 | API and consumer |
+| Redis 7.4 | Idempotency keys, full-list cache for stats | 6380 | API and consumer |
 
 ## Configuration
 
@@ -98,11 +104,35 @@ create replay can leave the row present.
 | `POST /todos` | Publish `todos.created`; optional `Idempotency-Key` header (max 255 chars); body max 1 MiB (413), title max 500 characters (400) |
 | `DELETE /todos/{id}` | Empty ID returns 400. A local miss returns 404 without publishing. Publish failure or timeout (10 s cap) returns 502 and keeps the local todo. Success returns 204 before durable deletion is guaranteed. |
 | `PUT`, `PATCH /todos/{id}` | In-memory todos only; PUT and PATCH body max 1 MiB (413), title max 500 characters (400) |
-| `GET /todos/durable` | Unchanged Postgres-backed collection (JSON keys `id`, `title`, `done`, `created_at`), oldest `created_at` first (stamped by the API, not the consumer), cached in Redis for 30s; optional `done=true\|false` and `limit` (positive integer: the first N rows after `done`; anything else returns 400); its behavior is separate from the in-memory `/todos` filter |
+| `GET /todos/durable` | One page of stored todos in ascending `created_at`, then `id` order |
+| `GET /todos/durable/stats` | Counts from the full durable list, cached in Redis for 30 seconds |
 
 `GET /todos/summary` returns integer `total`, `done`, and `open` counts from
 the in-memory store snapshot of the API process handling the request. It does
 not read Postgres, Redis, Kafka, or another API process.
+
+### GET /todos/durable
+
+The response is a JSON array with `id`, `title`, `done` and `created_at` on each
+todo. An empty page is `[]`. Without parameters you get the first 100 rows.
+Use `done=true` or `done=false` to filter before applying `limit` (1–100).
+
+For example, request `GET /todos/durable?done=false&limit=25`. If the response
+includes `X-Next-Cursor`, copy its opaque value into `after` on the next request.
+
+```http
+GET /todos/durable?done=false&limit=25&after=<cursor>
+```
+
+Repeat the filter on each request. You can change the page size. The last
+page omits the header even when full. Invalid or repeated parameters return
+400 naming the parameter. A missing store returns 503, a database timeout
+504 and other read failures 500.
+
+Each page reads Postgres directly. New commits after the cursor can appear
+on later pages. To see an insert that sorts before the cursor, reread that
+range. The API stamps creation time before publishing the event, so rows
+can arrive out of order.
 
 ## Migrations
 

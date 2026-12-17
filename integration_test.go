@@ -4,13 +4,16 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +23,7 @@ import (
 
 	"todo-service/cache"
 	"todo-service/event"
+	"todo-service/internal/dbmigrate"
 	"todo-service/pgstore"
 )
 
@@ -187,8 +191,7 @@ func TestKafkaPublisherRoundTrip(t *testing.T) {
 }
 
 // TestDurableStatsHTTPThroughListCache verifies the stats endpoint uses the
-// production route and the same Redis-backed list cache as /todos/durable,
-// rather than a separate aggregate query or cache.
+// production route and the Redis-backed list cache.
 func TestDurableStatsHTTPThroughListCache(t *testing.T) {
 	rdb := connectRedis(t)
 	ctx := context.Background()
@@ -266,18 +269,10 @@ func TestDurableStatsHTTPThroughListCache(t *testing.T) {
 	}
 }
 
-// TestDurableEndpointFiltering exercises the endpoint's filtering over the
-// real Postgres-backed read-through cache. The filtered requests deliberately
-// follow the cold complete read so they must use the same cached complete list.
 func TestDurableEndpointFiltering(t *testing.T) {
 	rdb := connectRedis(t)
 	ctx := context.Background()
-	ds, err := pgstore.New(requireEnv(t, "TODO_DATABASE_URL"))
-	if err != nil {
-		t.Fatalf("connect to postgres: %v", err)
-	}
-	t.Cleanup(func() { ds.Close() })
-
+	ds := pageStore(t)
 	if err := cache.InvalidateDurableList(ctx, rdb); err != nil {
 		t.Fatalf("clear cache: %v", err)
 	}
@@ -287,32 +282,21 @@ func TestDurableEndpointFiltering(t *testing.T) {
 	openID := fmt.Sprintf("verify-integration-filter-open-%d", suffix)
 	doneID := fmt.Sprintf("verify-integration-filter-done-%d", suffix)
 	created := time.Now().Add(-time.Second)
-	if err := ds.AddWithID(openID, "filter open", created); err != nil {
-		t.Fatalf("AddWithID open: %v", err)
-	}
-	if err := ds.AddWithID(doneID, "filter done", created.Add(time.Second)); err != nil {
-		t.Fatalf("AddWithID done: %v", err)
-	}
+	addPageTodo(t, ds, openID, created)
+	addPageTodo(t, ds, doneID, created.Add(time.Second))
 	if _, _, err := ds.Update(doneID, "filter done", true); err != nil {
 		t.Fatalf("Update done: %v", err)
 	}
-	t.Cleanup(func() { ds.Delete(openID); ds.Delete(doneID) })
 
 	s := newTestServer()
 	s.durable = cache.NewListCache(rdb, ds, time.Minute)
+	s.pager = ds
 
+	mux := http.NewServeMux()
+	s.registerRoutes(mux)
 	request := func(target string) []pgstore.Todo {
-		req := httptest.NewRequest(http.MethodGet, target, nil)
-		w := httptest.NewRecorder()
-		s.handleTodosDurable(w, req)
-		if w.Code != http.StatusOK {
-			t.Fatalf("GET %s: status %d body %q", target, w.Code, w.Body.String())
-		}
-		var todos []pgstore.Todo
-		if err := json.NewDecoder(w.Body).Decode(&todos); err != nil {
-			t.Fatalf("GET %s: decode: %v", target, err)
-		}
-		return todos
+		rows, _ := readPage(t, mux, target)
+		return rows
 	}
 	contains := func(todos []pgstore.Todo, id string) (int, bool) {
 		for i, todo := range todos {
@@ -324,6 +308,24 @@ func TestDurableEndpointFiltering(t *testing.T) {
 	}
 
 	complete := request("/todos/durable")
+	if n, err := rdb.Exists(ctx, cache.DurableListKey).Result(); err != nil || n != 0 {
+		t.Fatalf("page populated cache: count=%d err=%v", n, err)
+	}
+	stats := httptest.NewRecorder()
+	mux.ServeHTTP(stats, httptest.NewRequest(http.MethodGet, "/todos/durable/stats", nil))
+	if stats.Code != 200 {
+		t.Fatalf("stats status %d", stats.Code)
+	}
+	cached, err := json.Marshal(complete)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkCache := func() {
+		if body, err := rdb.Get(ctx, cache.DurableListKey).Result(); err != nil || body != string(cached) {
+			t.Fatalf("unexpected cached list: %s err=%v", body, err)
+		}
+	}
+	checkCache()
 	if rdb.Exists(ctx, cache.DurableListKey).Val() != 1 {
 		t.Fatal("cold complete read did not populate the durable-list cache key")
 	}
@@ -372,6 +374,8 @@ func TestDurableEndpointFiltering(t *testing.T) {
 	if len(warmComplete) != len(complete) {
 		t.Fatalf("filtered reads replaced complete cache: cold=%d warm=%d", len(complete), len(warmComplete))
 	}
+	checkPageFreshness(t, mux, ds, openID, created)
+	checkCache()
 }
 
 func requireEnv(t *testing.T, key string) string {
@@ -669,5 +673,193 @@ func TestDurableDelete(t *testing.T) {
 	}
 	if !kept {
 		t.Fatal("unrelated row missing")
+	}
+}
+
+func pageStore(t *testing.T) *pgstore.Store {
+	t.Helper()
+	// The pgstore suite can leave rows behind between runs. Use a clean
+	// migrated database so exact page boundaries never depend on those rows.
+	dsn := requireEnv(t, "TODO_DATABASE_URL")
+	u, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatal("invalid test database URL")
+	}
+	admin, err := sql.Open("postgres", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := admin.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	name := fmt.Sprintf("pages_test_%d", time.Now().UnixNano())
+	if _, err := admin.Exec("CREATE DATABASE " + name); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := admin.Exec("DROP DATABASE " + name); err != nil {
+			t.Error(err)
+		}
+	})
+	u.Path = "/" + name
+	if err := dbmigrate.Apply(u.String(), "up"); err != nil {
+		t.Fatal(err)
+	}
+	ds, err := pgstore.New(u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := ds.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return ds
+}
+
+func addPageTodo(t *testing.T, ds *pgstore.Store, id string, at time.Time) {
+	t.Helper()
+	if err := ds.AddWithID(id, "page fixture", at); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := ds.Delete(id); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+func todoIDs(rows []pgstore.Todo) []string {
+	var ids []string
+	for _, row := range rows {
+		ids = append(ids, row.ID)
+	}
+	return ids
+}
+
+func TestDurableStorePages(t *testing.T) {
+	ds := pageStore(t)
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	prefix := fmt.Sprintf("page-%d-", at.UnixNano())
+	a, b, c := prefix+"a", prefix+"b", prefix+"c"
+	addPageTodo(t, ds, c, at)
+	addPageTodo(t, ds, b, at)
+	addPageTodo(t, ds, a, at.Add(time.Second))
+	if _, found, err := ds.Update(c, "completed", true); err != nil || !found {
+		t.Fatalf("update: found=%v err=%v", found, err)
+	}
+	first := &pgstore.Position{CreatedAt: at, ID: b}
+	second := &pgstore.Position{CreatedAt: at, ID: c}
+	for _, tc := range []struct {
+		name string
+		req  pgstore.PageRequest
+		want []string
+		next *pgstore.Position
+	}{
+		{"tied boundary", pgstore.PageRequest{Limit: 1}, []string{b}, first},
+		{"resume tie", pgstore.PageRequest{Limit: 2, After: first}, []string{c, a}, nil},
+		{"one extra", pgstore.PageRequest{Limit: 2}, []string{b, c}, second},
+		{"short last", pgstore.PageRequest{Limit: 2, After: second}, []string{a}, nil},
+		{"open only", pgstore.PageRequest{Limit: 2, Done: new(false)}, []string{b, a}, nil},
+		{"done only", pgstore.PageRequest{Limit: 1, Done: new(true)}, []string{c}, nil},
+		{"empty", pgstore.PageRequest{Limit: 1, Done: new(true), After: second}, nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows, next, err := ds.ListPage(t.Context(), tc.req)
+			if err != nil || rows == nil || !slices.Equal(todoIDs(rows), tc.want) {
+				t.Fatalf("rows=%v want %v err=%v", rows, tc.want, err)
+			}
+			if (next == nil) != (tc.next == nil) || next != nil && (next.ID != tc.next.ID || !next.CreatedAt.Equal(tc.next.CreatedAt)) {
+				t.Fatalf("next=%v want %v", next, tc.next)
+			}
+		})
+	}
+	t.Run("missing limit", func(t *testing.T) {
+		if _, _, err := ds.ListPage(t.Context(), pgstore.PageRequest{}); err == nil {
+			t.Fatal("expected error for missing limit")
+		}
+	})
+	t.Run("cancelled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		rows, next, err := ds.ListPage(ctx, pgstore.PageRequest{Limit: 1})
+		if !errors.Is(err, context.Canceled) || rows != nil || next != nil {
+			t.Fatalf("rows=%v next=%v err=%v", rows, next, err)
+		}
+	})
+}
+
+func readPage(t *testing.T, mux *http.ServeMux, target string) ([]pgstore.Todo, string) {
+	t.Helper()
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, target, nil))
+	var rows []pgstore.Todo
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &rows) != nil || rows == nil {
+		t.Fatalf("GET %s: %d %s", target, w.Code, w.Body.String())
+	}
+	return rows, w.Header().Get("X-Next-Cursor")
+}
+
+func TestDurableTraversal(t *testing.T) {
+	ds := pageStore(t)
+	s := newTestServer()
+	s.pager = ds
+	mux := http.NewServeMux()
+	s.registerRoutes(mux)
+	at := time.Now()
+	var want []string
+	for i := range 250 {
+		id := fmt.Sprintf("page-%d-%03d", at.UnixNano(), i)
+		addPageTodo(t, ds, id, at)
+		want = append(want, id)
+	}
+	target := "/todos/durable"
+	var got []string
+	for _, size := range []int{100, 100, 50} {
+		rows, next := readPage(t, mux, target)
+		if len(rows) != size || (next == "") != (size == 50) {
+			t.Fatalf("got %d rows, cursor present=%v, expected page size %d", len(rows), next != "", size)
+		}
+		got = append(got, todoIDs(rows)...)
+		target = "/todos/durable?after=" + next
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("unexpected traversal: %v", got)
+	}
+}
+
+func checkPageFreshness(t *testing.T, mux *http.ServeMux, ds *pgstore.Store, openID string, at time.Time) {
+	t.Helper()
+	const first = "/todos/durable?done=false&limit=1"
+	later := openID + "-later"
+	addPageTodo(t, ds, later, at.Add(2*time.Second))
+	rows, next := readPage(t, mux, first)
+	if !slices.Equal(todoIDs(rows), []string{openID}) || next == "" {
+		t.Fatalf("first filtered page: %v, cursor=%q", rows, next)
+	}
+	follow := "/todos/durable?done=false&limit=3&after=" + next
+	rows, last := readPage(t, mux, follow)
+	if !slices.Equal(todoIDs(rows), []string{later}) || last != "" {
+		t.Fatalf("short final page: %v cursor=%q", rows, last)
+	}
+	earlier, middle := openID+"-earlier", openID+"-middle"
+	addPageTodo(t, ds, earlier, at.Add(-time.Second))
+	addPageTodo(t, ds, middle, at.Add(1500*time.Millisecond))
+	for _, tc := range []struct {
+		name, target string
+		want         []string
+		more         bool
+	}{
+		{"reread first", first, []string{earlier}, true},
+		{"resume after insert", follow, []string{middle, later}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, cursor := readPage(t, mux, tc.target)
+			if !slices.Equal(todoIDs(got), tc.want) || (cursor != "") != tc.more {
+				t.Fatalf("got %v cursor=%q", got, cursor)
+			}
+		})
 	}
 }

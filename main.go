@@ -2,11 +2,14 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -207,10 +210,12 @@ func decodeBody(w http.ResponseWriter, r *http.Request, dst any) bool {
 	return true
 }
 
-// DurableLister is the seam between handleTodosDurable and the real
-// pgstore.Store, so main_test.go's unit tests never need a live Postgres
-// -- the same injectable-dependency shape publisher uses in
-// publisher.go. pgstore.Store already satisfies this shape.
+// DurablePager reads fresh pages directly from Postgres.
+type DurablePager interface {
+	ListPage(context.Context, pgstore.PageRequest) ([]pgstore.Todo, *pgstore.Position, error)
+}
+
+// DurableLister supplies the complete list used for stats.
 type DurableLister interface {
 	List() ([]pgstore.Todo, error)
 }
@@ -221,6 +226,7 @@ type DurableLister interface {
 type server struct {
 	todos       *Store
 	durable     DurableLister
+	pager       DurablePager
 	idempotency IdempotencyStore
 	publisher   EventPublisher
 }
@@ -479,8 +485,6 @@ func (s *server) handleTodosSummary(w http.ResponseWriter, r *http.Request) {
 	jsonNewline(summary, w)
 }
 
-// readDurable centralizes the durable list read and its error responses. Both
-// durable endpoints therefore use exactly the same cache/Postgres path.
 func readDurable(w http.ResponseWriter, store DurableLister) ([]pgstore.Todo, bool) {
 	if store == nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -496,45 +500,110 @@ func readDurable(w http.ResponseWriter, store DurableLister) ([]pgstore.Todo, bo
 }
 
 func (s *server) handleTodosDurable(w http.ResponseWriter, r *http.Request) {
-	serveDurable(w, r, s.durable)
+	serveDurable(w, r, s.pager)
 }
 
-func serveDurable(w http.ResponseWriter, r *http.Request, store DurableLister) {
+const maxCursorLength = 8 << 10
+
+func encodeCursor(pos pgstore.Position) string {
+	if pos.ID == "" || len(pos.ID) > maxCursorLength || !utf8.ValidString(pos.ID) || strings.ContainsRune(pos.ID, 0) {
+		return ""
+	}
+	stamp, err := pos.CreatedAt.UTC().MarshalText()
+	if err != nil || base64.RawURLEncoding.EncodedLen(len(stamp)+1+len(pos.ID)) > maxCursorLength {
+		return ""
+	}
+	raw := string(stamp) + "\n" + pos.ID
+	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+}
+
+func parseCursor(values []string) (*pgstore.Position, bool) {
+	if values == nil {
+		return nil, true
+	}
+	if len(values) != 1 || len(values[0]) == 0 || len(values[0]) > maxCursorLength {
+		return nil, false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(values[0])
+	if err != nil {
+		return nil, false
+	}
+	stamp, id, _ := strings.Cut(string(raw), "\n")
+	at, err := time.Parse(time.RFC3339Nano, stamp)
+	if err != nil {
+		return nil, false
+	}
+	pos := pgstore.Position{CreatedAt: at, ID: id}
+	return &pos, encodeCursor(pos) == values[0]
+}
+
+func durablePageRequest(raw string) (pgstore.PageRequest, string) {
+	var req pgstore.PageRequest
+	q, err := url.ParseQuery(raw)
+	if err != nil {
+		for field := range strings.SplitSeq(raw, "&") {
+			if _, err := url.ParseQuery(field); err != nil {
+				key, _, _ := strings.Cut(field, "=")
+				name, err := url.QueryUnescape(key)
+				if err == nil && (name == "done" || name == "limit" || name == "after") {
+					return req, name + " has invalid encoding"
+				}
+			}
+		}
+		return req, "invalid query encoding"
+	}
+	done, valid := boolFilter(q["done"])
+	if !valid {
+		return req, "done must be true or false"
+	}
+	limit, valid := parseLimit(q["limit"])
+	if !valid || limit > 100 {
+		return req, "limit must be a positive integer up to 100"
+	}
+	if limit == 0 {
+		limit = 100
+	}
+	after, valid := parseCursor(q["after"])
+	if !valid {
+		return req, "after must be a valid cursor"
+	}
+	return pgstore.PageRequest{Limit: limit, Done: done, After: after}, ""
+}
+
+func serveDurable(w http.ResponseWriter, r *http.Request, store DurablePager) {
 	if r.Method != http.MethodGet {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	// An invalid done filter is a 400 whether or not the durable store is
-	// configured, so it is validated before the read.
-	values, hasDone := r.URL.Query()["done"]
-	var done bool
-	if hasDone {
-		if len(values) != 1 || (values[0] != "true" && values[0] != "false") {
-			http.Error(w, "done must be true or false", http.StatusBadRequest)
+	req, msg := durablePageRequest(r.URL.RawQuery)
+	if msg != "" {
+		http.Error(w, msg, http.StatusBadRequest)
+		return
+	}
+	if store == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 500*time.Millisecond)
+	defer cancel()
+	todos, next, err := store.ListPage(ctx, req)
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			status = http.StatusGatewayTimeout
+		}
+		log.Printf("read durable page failed (status %d)", status)
+		w.WriteHeader(status)
+		return
+	}
+	if next != nil {
+		cursor := encodeCursor(*next)
+		if cursor == "" {
+			log.Print("unusable durable page position")
+			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
-		done = values[0] == "true"
-	}
-	limit, validLimit := parseLimit(r.URL.Query()["limit"])
-	if !validLimit {
-		http.Error(w, "limit must be a positive integer", http.StatusBadRequest)
-		return
-	}
-	todos, ok := readDurable(w, store)
-	if !ok {
-		return
-	}
-	if hasDone {
-		filtered := make([]pgstore.Todo, 0, len(todos))
-		for _, todo := range todos {
-			if todo.Done == done {
-				filtered = append(filtered, todo)
-			}
-		}
-		todos = filtered
-	}
-	if limit > 0 && limit < len(todos) {
-		todos = todos[:limit]
+		w.Header().Set("X-Next-Cursor", cursor)
 	}
 	jsonNewline(todos, w)
 }
@@ -589,8 +658,7 @@ func jsonNewline(v any, w http.ResponseWriter) {
 // lets a retry claim the key and publish a second todo.
 const publishTimeout = 10 * time.Second
 
-// durableListCacheTTL bounds how stale GET /todos/durable can be -- see
-// cache.ListCache for when it is stale at all.
+// Stats can reuse the full list until invalidation or expiry.
 const durableListCacheTTL = 30 * time.Second
 
 func main() {
@@ -627,8 +695,9 @@ func main() {
 			log.Printf("connect durable store: %v -- /todos/durable will be unavailable", err)
 		} else {
 			defer ds.Close()
+			srv.pager = ds
 			srv.durable = cache.NewListCache(rdb, ds, durableListCacheTTL)
-			log.Printf("durable store connected, cached in redis for %s", durableListCacheTTL)
+			log.Printf("durable store connected, stats list cached in Redis for %s", durableListCacheTTL)
 		}
 	}
 
