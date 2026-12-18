@@ -9,8 +9,8 @@ including its numbers.
 After Andrej Karpathy's observations on how coding agents go wrong.
 
 - **Think before coding.** State your assumptions. If the ticket can be read more than one way, take
-  the narrowest reading that meets every acceptance criterion, do the work, and list the reading
-  under `Assumptions` in your summary. Stop without code only when two criteria contradict each
+  the narrowest reading that meets every acceptance criterion, do the work, and name the reading
+  as an assumption in your summary. Stop without code only when two criteria contradict each
   other or the ticket needs a protected file; then explain why in your summary.
 - **Simplicity first.** The least code that meets the acceptance criteria. No options, layers or
   abstractions the ticket does not need.

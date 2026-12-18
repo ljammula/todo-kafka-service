@@ -62,15 +62,16 @@ Tickets are markdown files in `backlog/`.
 2. Use the `tdd` skill: a failing test for each acceptance criterion, then the code.
 3. Use the `before-done` skill before you stop. It includes a self-review against the standards.
 4. If the ticket can be read more than one way, take the narrowest reading that meets every
-   criterion and list it under `Assumptions` in your summary. Stop without code only when two
+   criterion and name it as an assumption in your summary. Stop without code only when two
    criteria contradict each other or the ticket needs a protected file; explain why in the summary.
 5. Never skip, delete or weaken an existing test. If the dependency audit fails on a package your
    change did not add or bump, do not upgrade it: say so in the summary.
 6. Working a ticket from the Ticket to PR workflow or the local runner: do not commit, push or open
    a PR; the runner does that after the gate passes. Asked on a PR (`@claude`): commit and push your fix to that PR's
    branch once `./scripts/check.sh` passes.
-7. Finish by writing the summary file named in your instructions: what changed, which test covers
-   each acceptance criterion, `Assumptions`, and anything left open.
+7. Finish by writing the summary file named in your instructions, at most 8 lines and no headings:
+   what changed and why, the test that covers each acceptance criterion, and any assumption or open
+   question. Do not restate the ticket or the gate result; the PR shows both.
 
 ## Code Review Rules
 

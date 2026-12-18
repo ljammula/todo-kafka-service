@@ -1,19 +1,8 @@
 # Backlog
 
-One markdown file per ticket, named `T-<number>-<short-name>.md`. Start from `TEMPLATE.md`.
+One markdown file per ticket, named `T-<number>-<short-name>.md`; start from `TEMPLATE.md`.
 
-**Status:** `ready` → `in-review` (set on the PR) → `done` (you set it when you merge). Only
-`ready` tickets run.
-
-**Plan:** every ticket is planned before any code is written. Plans live in `plans/<ticket id>/`.
-`plan: review` stops there for you to read and edit the plan (uncommitted until it is built); the
-run prints how to build it. `plan: skip` is for trivial changes.
-
-**Run one:**
-
-- On a Mac: `~/.ticket-to-pr/local/run.sh --agent claude <repo> backlog/T-001-example.md`
-- On GitHub Actions: **Actions → Ticket to PR → Run workflow**, or
-  `gh workflow run ticket.yml -f ticket=backlog/T-001-example.md -f agent=claude`
-
-**On a project board:** open an issue for the ticket and put `Closes #<issue>` in it. The merge
-moves the card to Done.
+- **Status:** `ready`, then `in-review` (set by the PR), then `done` (you set it on merge). Only `ready` tickets run.
+- **Plan:** every ticket is planned first and the plan waits in the repo's `.ticket-to-pr/plans/<ticket id>/` (gitignored: a PR carries code, never a plan) for you to read and edit; the run prints how to build it. `plan: auto` builds without waiting; `plan: skip` is for trivial changes. A plan that changes a protected path (`.github/`, `scripts/`, `AGENTS.md`...) is never built: the run stops `NOT DONE` and a person makes that change. After a build, `built.md` in the folder names the PR.
+- **Run one:** `ticket-to-pr T-001`, or on Actions **Actions > Ticket to PR > Run workflow** (`gh workflow run ticket.yml -f ticket=backlog/T-001-example.md -f agent=claude`).
+- **Project board:** open an issue for the ticket and put `Closes #<issue>` in it; the merge moves the card to Done.

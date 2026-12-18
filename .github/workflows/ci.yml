@@ -2,30 +2,50 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
 
 permissions:
   contents: read
+  statuses: read
 
 jobs:
   gate:
     name: gate
+    # ticket-to-pr opens its PRs as drafts: the change's code runs here (open network, the repo's
+    # token) only once a person has read it and marked the PR ready for review.
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      - name: Skip if the ticket run's gate already passed on this commit
+        id: prior
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          state="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${SHA}/statuses" -q '[.[]|select(.context=="ticket-gate")][0].state // ""')"
+          if [ "$state" = success ]; then echo "done=true" >> "$GITHUB_OUTPUT"; echo "gate passed in the ticket run; not running it twice"; fi
       - uses: actions/checkout@v7
+        if: steps.prior.outputs.done != 'true'
         with:
           fetch-depth: 0  # lint compares against origin/main
       - uses: actions/setup-go@v7
+        if: steps.prior.outputs.done != 'true'
         with:
           go-version: stable
           check-latest: true
       - uses: golangci/golangci-lint-action@v9
+        if: steps.prior.outputs.done != 'true'
         with:
           version: v2.14.0
           install-only: true
+      - uses: astral-sh/setup-uv@v7  # Python repos: scripts/check.sh runs on uv
+        if: steps.prior.outputs.done != 'true'
       - name: scripts/check.sh
+        if: steps.prior.outputs.done != 'true'
         run: ./scripts/check.sh
 
   secret-scan:
