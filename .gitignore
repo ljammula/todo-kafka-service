@@ -34,3 +34,4 @@ coverage.out
 .ticket-gate.log
 .ticket.md
 backlog/plans/
+.ticket-to-pr/plans/
