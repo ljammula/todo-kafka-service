@@ -87,14 +87,46 @@ func scanTodos(rows *sql.Rows) ([]Todo, error) {
 // eventually lands durably. ON CONFLICT DO NOTHING makes this idempotent
 // against Kafka's own at-least-once redelivery -- cmd/consumer relies on
 // that to safely retry a message it isn't sure committed. A zero createdAt
-// means "unknown" and records the insert time instead.
+// means "unknown" and records the insert time instead. An id whose delete
+// was already applied (see DeleteContext) is not inserted.
 func (s *Store) AddWithID(id, title string, createdAt time.Time) error {
 	at := sql.NullTime{Time: createdAt, Valid: !createdAt.IsZero()}
-	_, err := s.db.Exec(
-		`INSERT INTO todos (id, title, done, created_at) VALUES ($1, $2, false, COALESCE($3, now())) ON CONFLICT (id) DO NOTHING`,
-		id, title, at,
-	)
-	return err
+	ctx := context.Background()
+	err := s.inLockedTx(ctx, id, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx,
+			`INSERT INTO todos (id, title, done, created_at)
+			SELECT $1, $2, false, COALESCE($3, now())
+			WHERE NOT EXISTS (SELECT 1 FROM deleted_todos WHERE id = $1)
+			ON CONFLICT (id) DO NOTHING`,
+			id, title, at,
+		)
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("add todo: %w", err)
+	}
+	return nil
+}
+
+// inLockedTx runs fn in a transaction holding a per-id advisory lock, so the
+// create and the delete of one id never interleave, whichever consumer
+// applies them. The lock key is a 64-bit hash; a collision only adds waiting.
+func (s *Store) inLockedTx(ctx context.Context, id string, fn func(*sql.Tx) error) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin transaction: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op after Commit; the original error is what matters
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, id); err != nil {
+		return fmt.Errorf("lock todo id: %w", err)
+	}
+	if err := fn(tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit transaction: %w", err)
+	}
+	return nil
 }
 
 func (s *Store) Get(id string) (Todo, bool, error) {
@@ -129,17 +161,31 @@ func (s *Store) Delete(id string) (bool, error) {
 	return s.DeleteContext(context.Background(), id)
 }
 
-// DeleteContext treats an already absent row as a successful replay.
+// DeleteContext removes the todo and remembers the id in deleted_todos for
+// good, so a create applied later or replayed cannot bring it back. An
+// already absent row is a successful replay; the result says whether a row
+// was removed.
 func (s *Store) DeleteContext(ctx context.Context, id string) (bool, error) {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM todos WHERE id = $1`, id)
+	var removed bool
+	err := s.inLockedTx(ctx, id, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO deleted_todos (id) VALUES ($1) ON CONFLICT (id) DO NOTHING`, id); err != nil {
+			return fmt.Errorf("record deleted todo: %w", err)
+		}
+		res, err := tx.ExecContext(ctx, `DELETE FROM todos WHERE id = $1`, id)
+		if err != nil {
+			return fmt.Errorf("remove todo row: %w", err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("count deleted todos: %w", err)
+		}
+		removed = n > 0
+		return nil
+	})
 	if err != nil {
 		return false, fmt.Errorf("delete todo: %w", err)
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("count deleted todos: %w", err)
-	}
-	return n > 0, nil
+	return removed, nil
 }
 
 type Position struct {

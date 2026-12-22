@@ -90,9 +90,12 @@ A custom `KAFKA_TOPIC` such as `team` selects `team` and `team.deleted`.
 Without `KAFKA_BROKERS`, the API keeps creates and deletes local.
 
 Upgrade all consumers before deploying the new API. Older APIs delete only
-locally. Kafka provides no ordering across these topics. Wait for a create
-to appear in the durable list before deleting it. An early delete or a late
-create replay can leave the row present.
+locally. Kafka provides no ordering across these topics, so the consumer
+remembers every delete in the `deleted_todos` table (migration 000003) and
+never inserts a remembered id. A delete consumed before its create, a restart
+between them, two consumers handling them at once, or a replay of either event
+all leave the todo absent: there is no need to wait before deleting. Apply
+migration 000003 before deploying the new consumer.
 
 ## Endpoints
 

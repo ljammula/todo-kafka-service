@@ -23,7 +23,7 @@ separate service package.
 |---|---|
 | Processes | Two: the API and the consumer. The API keeps its own in-memory todos, so they are per process |
 | Write path | `POST /todos` publishes `todos.created` to Kafka; the consumer inserts into Postgres. A todo is durable only after the consumer has handled its event |
-| Delivery contract | At-least-once: the consumer inserts with `ON CONFLICT (id) DO NOTHING` and commits the offset after the insert; a failed insert is retried in place, later messages wait; a malformed or invalid event (empty id, blank title) is committed without saving |
+| Delivery contract | At-least-once: the consumer inserts with `ON CONFLICT (id) DO NOTHING` unless the id was deleted, and commits the offset after the insert; a failed insert is retried in place, later messages wait; a malformed or invalid event (empty id, blank title) is committed without saving |
 | Cache | Redis, shared: `todos:durable:list`, TTL 30 s, deleted by the consumer after an insert or delete. A Redis error reads Postgres and skips the write-back |
 | Idempotency | `Idempotency-Key` on `POST /todos`: Redis claim for 30 s, result kept 24 h |
 | Timeouts in use | Redis cache call 100 ms; idempotency store call 2 s; Kafka publish 10 s |
@@ -38,11 +38,16 @@ the local item on failure and returns 502.
 
 The same consumer group handles both topics. Each delete attempt has 2 s.
 An absent row succeeds, so at-least-once delivery is safe for repeated deletes.
+Each delete also records its id in `deleted_todos` (kept forever, no expiry), and
+create and delete take a per-id Postgres advisory lock in one transaction, so a
+create never inserts a deleted id, whatever the order, restart, replay or
+concurrent consumer. Old events need no change; the table is added before use,
+so the previous version keeps working.
 SQL failures block later fetches during retries with 500 ms to 10 s backoff.
 After success the consumer attempts Redis eviction and commits even if
 eviction fails. Delete commits have 5 s, including skips for malformed
 messages, blank IDs or invalid timestamps. Commit failures are logged and
-may cause replay. Create and delete topics have independent ordering.
+may cause replay. The two topics are unordered, which the tombstone makes harmless.
 
 ## Verification
 
