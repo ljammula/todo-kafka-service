@@ -3,7 +3,9 @@
 package pgstore
 
 import (
+	"fmt"
 	"os"
+	"sync"
 	"testing"
 	"time"
 )
@@ -24,8 +26,8 @@ func openTestStore(t *testing.T) *Store {
 		t.Fatalf("connect to postgres: %v", err)
 	}
 	t.Cleanup(func() { s.Close() })
-	if _, err := s.db.Exec(`TRUNCATE todos`); err != nil {
-		t.Fatalf("reset todos table: %v", err)
+	if _, err := s.db.Exec(`TRUNCATE todos, deleted_todos`); err != nil {
+		t.Fatalf("reset todo tables: %v", err)
 	}
 	return s
 }
@@ -145,5 +147,120 @@ func TestListOrdering(t *testing.T) {
 	}
 	if len(list) != 2 || list[0].Title != "a" || list[1].Title != "b" {
 		t.Fatalf("unexpected list: %+v", list)
+	}
+}
+
+func requireAbsent(t *testing.T, s *Store, id string) {
+	t.Helper()
+	if _, ok, err := s.Get(id); err != nil || ok {
+		t.Fatalf("Get %s: ok=%v err=%v, want absent", id, ok, err)
+	}
+}
+
+// TestDeleteOrderAndReplay: whatever order and however often the create and
+// delete of one id are applied, once both were applied the todo is absent.
+func TestDeleteOrderAndReplay(t *testing.T) {
+	const (
+		c = "create"
+		d = "delete"
+	)
+	cases := map[string][]string{
+		"delete before create":             {d, c},
+		"create then delete":               {c, d},
+		"delete, create, both redelivered": {d, c, d, c, c, d},
+		"create, delete, create replayed":  {c, d, c, c},
+		"delete repeated before create":    {d, d, d, c},
+	}
+	for name, events := range cases {
+		t.Run(name, func(t *testing.T) {
+			s := openTestStore(t)
+			for _, e := range events {
+				switch e {
+				case c:
+					if err := s.AddWithID("t1", "x", time.Time{}); err != nil {
+						t.Fatalf("AddWithID: %v", err)
+					}
+				case d:
+					if _, err := s.Delete("t1"); err != nil {
+						t.Fatalf("Delete: %v", err)
+					}
+				}
+			}
+			requireAbsent(t, s, "t1")
+		})
+	}
+}
+
+// TestDeleteSurvivesRestart: the memory of a delete lives in Postgres, so a
+// new Store (a restarted consumer) between the two events still honours it.
+func TestDeleteSurvivesRestart(t *testing.T) {
+	s := openTestStore(t)
+	if _, err := s.Delete("t1"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	restarted, err := New(os.Getenv("TODO_DATABASE_URL"))
+	if err != nil {
+		t.Fatalf("reconnect: %v", err)
+	}
+	defer restarted.Close()
+	if err := restarted.AddWithID("t1", "x", time.Time{}); err != nil {
+		t.Fatalf("AddWithID: %v", err)
+	}
+	requireAbsent(t, restarted, "t1")
+}
+
+func TestDeleteReportsRemovedRow(t *testing.T) {
+	s := openTestStore(t)
+	if removed, err := s.Delete("none"); err != nil || removed {
+		t.Fatalf("Delete of unknown id: removed=%v err=%v, want false", removed, err)
+	}
+	if err := s.AddWithID("other", "x", time.Time{}); err != nil {
+		t.Fatalf("AddWithID: %v", err)
+	}
+	if removed, err := s.Delete("other"); err != nil || !removed {
+		t.Fatalf("Delete: removed=%v err=%v, want true", removed, err)
+	}
+}
+
+// TestConcurrentCreateAndDelete: two consumers applying the two events of
+// one id at the same moment must never leave the row behind.
+func TestConcurrentCreateAndDelete(t *testing.T) {
+	s := openTestStore(t)
+	other, err := New(os.Getenv("TODO_DATABASE_URL"))
+	if err != nil {
+		t.Fatalf("second consumer: %v", err)
+	}
+	defer other.Close()
+
+	const n = 100
+	var wg sync.WaitGroup
+	errs := make(chan error, 2*n)
+	for i := 0; i < n; i++ {
+		id := fmt.Sprintf("c%d", i)
+		start := make(chan struct{})
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			errs <- s.AddWithID(id, "x", time.Time{})
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, err := other.Delete(id)
+			errs <- err
+		}()
+		close(start)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent write: %v", err)
+		}
+	}
+	list, err := s.List()
+	if err != nil || len(list) != 0 {
+		t.Fatalf("List: %+v err=%v, want empty", list, err)
 	}
 }
