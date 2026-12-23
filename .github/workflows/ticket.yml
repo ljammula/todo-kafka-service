@@ -23,8 +23,9 @@ permissions:
 
 jobs:
   ticket:
-    uses: ljammula/ticket-to-pr/.github/workflows/ticket.yml@v2
+    uses: ljammula/ticket-to-pr/.github/workflows/ticket.yml@bdfb0913b11b3ce4ec8d1f726f6b43f1fe6634c4
     with:
+      kit-ref: bdfb0913b11b3ce4ec8d1f726f6b43f1fe6634c4
       ticket: ${{ inputs.ticket }}
       agent: ${{ inputs.agent }}
       model: ${{ inputs.model }}
