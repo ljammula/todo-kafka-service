@@ -64,3 +64,25 @@ func TestTopics(t *testing.T) {
 		})
 	}
 }
+
+func TestKnown(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		eventType string
+		want      bool
+	}{
+		{"created", "todos.created", true},
+		{"deleted", "todos.deleted", true},
+		{"empty", "", false},
+		{"unknown", "todos.updated", false},
+		{"different case", "Todos.Created", false},
+		{"padded", " todos.created ", false},
+		{"overridden deleted topic", "team.deleted", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Known(tc.eventType); got != tc.want {
+				t.Errorf("Known(%q) = %v, want %v", tc.eventType, got, tc.want)
+			}
+		})
+	}
+}
