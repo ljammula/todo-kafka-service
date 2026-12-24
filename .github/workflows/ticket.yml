@@ -23,10 +23,10 @@ permissions:
 
 jobs:
   ticket:
-    uses: ljammula/ticket-to-pr/.github/workflows/ticket.yml@7da7a1c3c567abee636537d91cf2b672db73d9c6
+    uses: ljammula/ticket-to-pr/.github/workflows/ticket.yml@fe62457eb62a5ffb77ec06a4a8004276ff74fc14
     with:
       ticket: ${{ inputs.ticket }}
       agent: ${{ inputs.agent }}
       model: ${{ inputs.model }}
-      kit-ref: 7da7a1c3c567abee636537d91cf2b672db73d9c6
+      kit-ref: fe62457eb62a5ffb77ec06a4a8004276ff74fc14
     secrets: inherit
