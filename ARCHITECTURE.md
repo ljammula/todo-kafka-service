@@ -6,7 +6,7 @@
 |---|---|
 | `main.go`, `delete.go`, `id.go`, `idempotency.go`, `kafka.go`, `publisher.go`, `summary.go` | The API process (package `main`): HTTP handlers, the in-memory todo store, the idempotency store, the Kafka publisher |
 | `cmd/consumer/` | The consumer process: `todos.created` and `todos.deleted` events into Postgres |
-| `pgstore/` | Postgres access |
+| `pgstore/` | Postgres access; each process opens at most 20 connections, callers past that wait |
 | `migrations/`, `internal/dbmigrate/`, `cmd/db-migrate/` | Embedded SQL migrations and the `golang-migrate` command |
 | `cache/` | Redis read-through cache for the durable list |
 | `event/` | Shared `TodoCreated` and `TodoDeleted` types and topic names |

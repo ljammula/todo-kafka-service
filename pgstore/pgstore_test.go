@@ -3,6 +3,9 @@
 package pgstore
 
 import (
+	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -262,5 +265,89 @@ func TestConcurrentCreateAndDelete(t *testing.T) {
 	list, err := s.List()
 	if err != nil || len(list) != 0 {
 		t.Fatalf("List: %+v err=%v, want empty", list, err)
+	}
+}
+
+func TestNewLimitsOpenConnections(t *testing.T) {
+	s := openTestStore(t)
+	if got := s.db.Stats().MaxOpenConnections; got != maxOpenConns {
+		t.Fatalf("MaxOpenConnections = %d, want %d", got, maxOpenConns)
+	}
+}
+
+func TestConnectionLimit(t *testing.T) {
+	tests := []struct {
+		name string
+		run  func(t *testing.T, s *Store, release func())
+	}{
+		{"caller waits, then succeeds", func(t *testing.T, s *Store, release func()) {
+			done := make(chan error, 1)
+			go func() { done <- s.AddWithID("wait1", "waits", time.Time{}) }()
+			select {
+			case err := <-done:
+				t.Fatalf("call returned while the pool was exhausted: %v", err)
+			case <-time.After(100 * time.Millisecond):
+			}
+			release()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("AddWithID after release: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("AddWithID still waiting after a connection was released")
+			}
+			if _, ok, err := s.Get("wait1"); err != nil || !ok {
+				t.Fatalf("row missing after waiting caller: ok=%v err=%v", ok, err)
+			}
+		}},
+		{"cancelled ListPage returns", func(t *testing.T, s *Store, _ func()) {
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			if _, _, err := s.ListPage(ctx, PageRequest{Limit: 10}); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("ListPage err = %v, want DeadlineExceeded", err)
+			}
+		}},
+		{"cancelled DeleteContext", func(t *testing.T, s *Store, _ func()) {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			if _, err := s.DeleteContext(ctx, "x"); !errors.Is(err, context.Canceled) {
+				t.Fatalf("DeleteContext err = %v, want Canceled", err)
+			}
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := open(os.Getenv("TODO_DATABASE_URL"), 2)
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			t.Cleanup(func() { s.Close() })
+			if _, err := s.db.Exec(`TRUNCATE todos, deleted_todos`); err != nil {
+				t.Fatalf("reset: %v", err)
+			}
+			var held []*sql.Conn
+			var once sync.Once
+			release := func() {
+				once.Do(func() {
+					for _, c := range held {
+						c.Close()
+					}
+				})
+			}
+			for i := 0; i < 2; i++ {
+				c, err := s.db.Conn(context.Background())
+				if err != nil {
+					t.Fatalf("hold connection: %v", err)
+				}
+				held = append(held, c)
+			}
+			defer release()
+			tc.run(t, s, release)
+			release()
+			if err := s.AddWithID("after", "still works", time.Time{}); err != nil {
+				t.Fatalf("store unusable after case (leaked connection?): %v", err)
+			}
+		})
 	}
 }

@@ -57,7 +57,7 @@ Startup, both processes:
 ```text
 REDIS_ADDR set and PING ok? --no--> exit 1
             | yes
-pgstore.New: connect to the already-migrated Postgres database
+pgstore.New: connect to the already-migrated Postgres database (at most 20 connections per process)
 ```
 
 Apply schema changes separately before starting the service:
