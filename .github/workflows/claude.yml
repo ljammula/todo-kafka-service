@@ -1,6 +1,9 @@
 name: Claude (fix on request)
 
-# Comment "@claude <what to fix>" on a PR and Claude pushes a fix to that PR's branch.
+# Comment "@claude <what to fix>" on a PR and Claude pushes a fix to that PR's branch. Never on a
+# draft (ticket-to-pr's PRs stay drafts until a person has read the change, and this job holds the
+# Claude token and can push), nor on a PR from a fork, nor on a comment the runner posted (it starts
+# with "<!-- ticket-to-pr" and may quote the agent's own words).
 on:
   issue_comment:
     types: [created]
@@ -8,10 +11,27 @@ on:
     types: [created]
 
 jobs:
-  claude:
+  ready:
     if: |
-      (github.event_name == 'issue_comment' && github.event.issue.pull_request && contains(github.event.comment.body, '@claude')) ||
-      (github.event_name == 'pull_request_review_comment' && contains(github.event.comment.body, '@claude'))
+      ((github.event_name == 'issue_comment' && github.event.issue.pull_request && contains(github.event.comment.body, '@claude')) ||
+       (github.event_name == 'pull_request_review_comment' && contains(github.event.comment.body, '@claude'))) &&
+      !contains(github.event.comment.body, '<!-- ticket-to-pr')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      ready: ${{ steps.pr.outputs.ready }}
+    steps:
+      # Asked now, not read from the event: an issue comment's payload need not carry the draft flag.
+      - id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.issue.number || github.event.pull_request.number }}
+        run: echo "ready=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" --jq '.draft == false and .head.repo.full_name == .base.repo.full_name')" >> "$GITHUB_OUTPUT"
+  claude:
+    needs: ready
+    if: needs.ready.outputs.ready == 'true'
     permissions:
       contents: write
       pull-requests: write
@@ -19,4 +39,5 @@ jobs:
       id-token: write
       actions: read
     uses: ljammula/ticket-to-pr/.github/workflows/fix.yml@v2
-    secrets: inherit
+    secrets:  # the one it needs, not every secret the repo has
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
