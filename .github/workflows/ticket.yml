@@ -28,4 +28,10 @@ jobs:
       ticket: ${{ inputs.ticket }}
       agent: ${{ inputs.agent }}
       model: ${{ inputs.model }}
-    secrets: inherit
+    secrets:  # the ones it reads, not every secret the repo has; one you did not set is empty
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
+      TICKET_APP_PRIVATE_KEY: ${{ secrets.TICKET_APP_PRIVATE_KEY }}
+      TICKET_BOT_TOKEN: ${{ secrets.TICKET_BOT_TOKEN }}
