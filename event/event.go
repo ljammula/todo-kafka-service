@@ -41,6 +41,16 @@ func (e TodoDeleted) Valid() bool {
 
 const TodosDeletedTopic = "todos.deleted"
 
+// Known reports whether eventType is the name of an event type this package
+// defines.
+func Known(eventType string) bool {
+	switch eventType {
+	case "TodoCreated", "TodoDeleted":
+		return true
+	}
+	return false
+}
+
 // Topics isolates delete events when deployments override the create topic.
 func Topics(override string) (created, deleted string) {
 	if override == "" || override == TodosCreatedTopic {
