@@ -32,15 +32,21 @@ type Store struct {
 	db *sql.DB
 }
 
+// maxOpenConns is the most connections one Store opens; callers past it wait.
+const maxOpenConns = 20
+
 // New opens a connection pool against dsn. Apply migrations separately with
 // `make db-migrate up` before starting the service. dsn is a standard
 // postgres:// connection string, e.g.
 // "postgres://todo:todo@localhost:5433/todo?sslmode=disable".
-func New(dsn string) (*Store, error) {
+func New(dsn string) (*Store, error) { return open(dsn, maxOpenConns) }
+
+func open(dsn string, maxConns int) (*Store, error) {
 	db, err := sql.Open("postgres", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open postgres: %w", err)
 	}
+	db.SetMaxOpenConns(maxConns)
 	if err := db.Ping(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("ping postgres: %w", err)
