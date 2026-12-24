@@ -23,11 +23,12 @@ permissions:
 
 jobs:
   ticket:
-    uses: ljammula/ticket-to-pr/.github/workflows/ticket.yml@v2
+    uses: ljammula/ticket-to-pr/.github/workflows/ticket.yml@ef7ec47ed09922eea0297a84d0ebe6bc8cce72e8
     with:
       ticket: ${{ inputs.ticket }}
       agent: ${{ inputs.agent }}
       model: ${{ inputs.model }}
+      kit-ref: ef7ec47ed09922eea0297a84d0ebe6bc8cce72e8
     secrets:  # the ones it reads, not every secret the repo has; one you did not set is empty
       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
       CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
