@@ -26,6 +26,42 @@ func TestTodoCreatedValid(t *testing.T) {
 	}
 }
 
+func TestTodoCreatedDueDate(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+		ok   bool
+	}{
+		{"no key", `{"id":"A","title":"x"}`, true},
+		{"valid", `{"id":"A","title":"x","due_date":"2026-12-31"}`, true},
+		{"leap day", `{"id":"A","title":"x","due_date":"2024-02-29"}`, true},
+		{"not a leap year", `{"id":"A","title":"x","due_date":"2026-02-29"}`, false},
+		{"unpadded month", `{"id":"A","title":"x","due_date":"2026-1-01"}`, false},
+		{"empty", `{"id":"A","title":"x","due_date":""}`, false},
+		{"number", `{"id":"A","title":"x","due_date":42}`, false},
+		{"null", `{"id":"A","title":"x","due_date":null}`, false},
+		{"year zero", `{"id":"A","title":"x","due_date":"0000-01-01"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var evt TodoCreated
+			if err := json.Unmarshal([]byte(tc.raw), &evt); (err == nil) != tc.ok {
+				t.Fatalf("decode %s: err = %v, want ok=%t", tc.raw, err, tc.ok)
+			}
+			if !tc.ok {
+				return
+			}
+			// Encoding it again shows both the kept date and the wire format.
+			got, err := json.Marshal(evt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tc.raw {
+				t.Errorf("encoded %s, want %s", got, tc.raw)
+			}
+		})
+	}
+}
+
 func TestTodoDeleted(t *testing.T) {
 	now := time.Now().UTC()
 	for _, tc := range []struct {

@@ -22,25 +22,11 @@ import (
 	"todo-service/pgstore"
 )
 
-type inputDate string
-
-func (d *inputDate) UnmarshalJSON(data []byte) error {
-	var value string
-	if err := json.Unmarshal(data, &value); err != nil {
-		return err
-	}
-	if _, err := time.Parse(time.DateOnly, value); err != nil {
-		return err
-	}
-	*d = inputDate(value)
-	return nil
-}
-
 // A nil value means omitted. Explicit null sets a pointer to the empty date.
 type patchDate struct{ value *string }
 
 func (d *patchDate) UnmarshalJSON(data []byte) error {
-	var date *inputDate
+	var date *event.Date
 	if err := json.Unmarshal(data, &date); err != nil {
 		return err
 	}
@@ -324,7 +310,7 @@ func (s *server) handleTodos(w http.ResponseWriter, r *http.Request) {
 func (s *server) createTodo(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Title   string
-		DueDate inputDate `json:"due_date"`
+		DueDate event.Date `json:"due_date"`
 	}
 	if !decodeBody(w, r, &body) {
 		return
@@ -378,7 +364,7 @@ func (s *server) createTodo(w http.ResponseWriter, r *http.Request) {
 	// event is confirmed queued.
 	id := newTodoID()
 	publishCtx, cancel := context.WithTimeout(keyCtx, publishTimeout)
-	err := s.publisher.Publish(publishCtx, event.TodoCreated{ID: id, Title: body.Title, CreatedAt: time.Now().UTC()})
+	err := s.publisher.Publish(publishCtx, event.TodoCreated{ID: id, Title: body.Title, CreatedAt: time.Now().UTC(), DueDate: body.DueDate})
 	cancel()
 	if err != nil {
 		log.Printf("publish todo.created for %s: %v", id, err)
@@ -412,9 +398,9 @@ func (s *server) replaceTodo(w http.ResponseWriter, r *http.Request, path string
 		return
 	}
 	var body struct {
-		Title   string    `json:"title"`
-		Done    bool      `json:"done"`
-		DueDate inputDate `json:"due_date"`
+		Title   string     `json:"title"`
+		Done    bool       `json:"done"`
+		DueDate event.Date `json:"due_date"`
 	}
 	if !decodeBody(w, r, &body) {
 		return

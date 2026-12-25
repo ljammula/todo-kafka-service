@@ -52,7 +52,7 @@ func (w *fakeWorld) CommitMessages(ctx context.Context, msgs ...kafka.Message) e
 	return w.commitErr
 }
 
-func (w *fakeWorld) AddWithID(id, _ string, _ time.Time) error {
+func (w *fakeWorld) AddWithID(id, _ string, _ time.Time, _ string) error {
 	w.log = append(w.log, "store "+id)
 	if w.failures[id] > 0 {
 		w.failures[id]--
@@ -178,6 +178,12 @@ func TestRunSkipsInvalidEvent(t *testing.T) {
 		{"null", `null`},
 		{"empty id", `{"title":"x"}`},
 		{"blank title", `{"id":"bad","title":"  "}`},
+		{"due date not a leap year", `{"id":"bad","title":"x","due_date":"2026-02-29"}`},
+		{"due date unpadded month", `{"id":"bad","title":"x","due_date":"2026-1-01"}`},
+		{"due date empty", `{"id":"bad","title":"x","due_date":""}`},
+		{"due date number", `{"id":"bad","title":"x","due_date":42}`},
+		{"due date null", `{"id":"bad","title":"x","due_date":null}`},
+		{"due date year zero", `{"id":"bad","title":"x","due_date":"0000-01-01"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := &fakeWorld{}

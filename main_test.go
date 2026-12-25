@@ -1139,16 +1139,19 @@ func TestTodosDurableLimitStoreError(t *testing.T) {
 func TestTodosDurableRawKeys(t *testing.T) {
 	created := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	tests := []struct {
-		name  string
-		query string
+		name    string
+		query   string
+		dueDate string
 	}{
-		{"plain", ""},
-		{"done filter", "?done=true"},
-		{"limit", "?limit=1"},
+		{"plain", "", ""},
+		{"done filter", "?done=true", ""},
+		{"limit", "?limit=1", ""},
+		{"due date", "", "2026-12-31"},
+		{"due date with done filter", "?done=true", "2026-12-31"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			store := fakeDurable{todos: []pgstore.Todo{{ID: "1", Title: "a", Done: true, CreatedAt: created}}}
+			store := fakeDurable{todos: []pgstore.Todo{{ID: "1", Title: "a", Done: true, CreatedAt: created, DueDate: tt.dueDate}}}
 			w := serveDurableRequest("/todos/durable"+tt.query, store)
 			if w.Code != 200 {
 				t.Fatalf("expected 200, got %d", w.Code)
@@ -1162,8 +1165,15 @@ func TestTodosDurableRawKeys(t *testing.T) {
 				keys = append(keys, k)
 			}
 			sort.Strings(keys)
-			if want := []string{"created_at", "done", "id", "title"}; !reflect.DeepEqual(keys, want) {
+			want := []string{"created_at", "done", "id", "title"}
+			if tt.dueDate != "" {
+				want = []string{"created_at", "done", "due_date", "id", "title"}
+			}
+			if !reflect.DeepEqual(keys, want) {
 				t.Fatalf("keys = %v, want %v", keys, want)
+			}
+			if got := string(rows[0]["due_date"]); tt.dueDate != "" && got != `"`+tt.dueDate+`"` {
+				t.Fatalf("due_date = %s, want %q", got, tt.dueDate)
 			}
 			var ts string
 			if err := json.Unmarshal(rows[0]["created_at"], &ts); err != nil {

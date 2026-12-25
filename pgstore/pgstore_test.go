@@ -38,7 +38,7 @@ func openTestStore(t *testing.T) *Store {
 func TestAddWithIDAndGet(t *testing.T) {
 	s := openTestStore(t)
 
-	if err := s.AddWithID("t1", "buy milk", time.Time{}); err != nil {
+	if err := s.AddWithID("t1", "buy milk", time.Time{}, ""); err != nil {
 		t.Fatalf("AddWithID: %v", err)
 	}
 
@@ -57,12 +57,12 @@ func TestAddWithIDAndGet(t *testing.T) {
 func TestAddWithIDIsIdempotent(t *testing.T) {
 	s := openTestStore(t)
 
-	if err := s.AddWithID("t1", "first title", time.Time{}); err != nil {
+	if err := s.AddWithID("t1", "first title", time.Time{}, ""); err != nil {
 		t.Fatalf("AddWithID (first): %v", err)
 	}
 	// Simulates Kafka redelivering the same message -- must not error and
 	// must not overwrite the existing row.
-	if err := s.AddWithID("t1", "second title", time.Time{}); err != nil {
+	if err := s.AddWithID("t1", "second title", time.Time{}, ""); err != nil {
 		t.Fatalf("AddWithID (redelivery): %v", err)
 	}
 
@@ -78,7 +78,7 @@ func TestAddWithIDIsIdempotent(t *testing.T) {
 func TestUpdateAndDelete(t *testing.T) {
 	s := openTestStore(t)
 
-	if err := s.AddWithID("t1", "old title", time.Time{}); err != nil {
+	if err := s.AddWithID("t1", "old title", time.Time{}, ""); err != nil {
 		t.Fatalf("AddWithID: %v", err)
 	}
 
@@ -114,10 +114,10 @@ func TestAddWithIDKeepsGivenCreatedAt(t *testing.T) {
 	s := openTestStore(t)
 	earlier := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 
-	if err := s.AddWithID("a", "a", time.Time{}); err != nil {
+	if err := s.AddWithID("a", "a", time.Time{}, ""); err != nil {
 		t.Fatalf("AddWithID a: %v", err)
 	}
-	if err := s.AddWithID("b", "b", earlier); err != nil {
+	if err := s.AddWithID("b", "b", earlier, ""); err != nil {
 		t.Fatalf("AddWithID b: %v", err)
 	}
 
@@ -137,10 +137,10 @@ func TestAddWithIDKeepsGivenCreatedAt(t *testing.T) {
 func TestListOrdering(t *testing.T) {
 	s := openTestStore(t)
 
-	if err := s.AddWithID("a", "a", time.Time{}); err != nil {
+	if err := s.AddWithID("a", "a", time.Time{}, ""); err != nil {
 		t.Fatalf("AddWithID a: %v", err)
 	}
-	if err := s.AddWithID("b", "b", time.Time{}); err != nil {
+	if err := s.AddWithID("b", "b", time.Time{}, ""); err != nil {
 		t.Fatalf("AddWithID b: %v", err)
 	}
 
@@ -180,7 +180,7 @@ func TestDeleteOrderAndReplay(t *testing.T) {
 			for _, e := range events {
 				switch e {
 				case c:
-					if err := s.AddWithID("t1", "x", time.Time{}); err != nil {
+					if err := s.AddWithID("t1", "x", time.Time{}, ""); err != nil {
 						t.Fatalf("AddWithID: %v", err)
 					}
 				case d:
@@ -206,7 +206,7 @@ func TestDeleteSurvivesRestart(t *testing.T) {
 		t.Fatalf("reconnect: %v", err)
 	}
 	defer restarted.Close()
-	if err := restarted.AddWithID("t1", "x", time.Time{}); err != nil {
+	if err := restarted.AddWithID("t1", "x", time.Time{}, ""); err != nil {
 		t.Fatalf("AddWithID: %v", err)
 	}
 	requireAbsent(t, restarted, "t1")
@@ -217,7 +217,7 @@ func TestDeleteReportsRemovedRow(t *testing.T) {
 	if removed, err := s.Delete("none"); err != nil || removed {
 		t.Fatalf("Delete of unknown id: removed=%v err=%v, want false", removed, err)
 	}
-	if err := s.AddWithID("other", "x", time.Time{}); err != nil {
+	if err := s.AddWithID("other", "x", time.Time{}, ""); err != nil {
 		t.Fatalf("AddWithID: %v", err)
 	}
 	if removed, err := s.Delete("other"); err != nil || !removed {
@@ -245,7 +245,7 @@ func TestConcurrentCreateAndDelete(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			errs <- s.AddWithID(id, "x", time.Time{})
+			errs <- s.AddWithID(id, "x", time.Time{}, "")
 		}()
 		go func() {
 			defer wg.Done()
@@ -282,7 +282,7 @@ func TestConnectionLimit(t *testing.T) {
 	}{
 		{"caller waits, then succeeds", func(t *testing.T, s *Store, release func()) {
 			done := make(chan error, 1)
-			go func() { done <- s.AddWithID("wait1", "waits", time.Time{}) }()
+			go func() { done <- s.AddWithID("wait1", "waits", time.Time{}, "") }()
 			select {
 			case err := <-done:
 				t.Fatalf("call returned while the pool was exhausted: %v", err)
@@ -345,8 +345,49 @@ func TestConnectionLimit(t *testing.T) {
 			defer release()
 			tc.run(t, s, release)
 			release()
-			if err := s.AddWithID("after", "still works", time.Time{}); err != nil {
+			if err := s.AddWithID("after", "still works", time.Time{}, ""); err != nil {
 				t.Fatalf("store unusable after case (leaked connection?): %v", err)
+			}
+		})
+	}
+}
+
+// TestAddWithIDStoresDueDate reads the column itself first, so a mistake in
+// both the write and the read cannot cancel out.
+func TestAddWithIDStoresDueDate(t *testing.T) {
+	for _, tc := range []struct{ name, dueDate string }{
+		{"with a date", "2026-12-31"},
+		{"without", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := openTestStore(t)
+			if err := s.AddWithID("t1", "pay rent", time.Time{}, tc.dueDate); err != nil {
+				t.Fatalf("AddWithID: %v", err)
+			}
+
+			var stored sql.NullTime
+			if err := s.db.QueryRow(`SELECT due_date FROM todos WHERE id = 't1'`).Scan(&stored); err != nil {
+				t.Fatalf("read due_date column: %v", err)
+			}
+			if stored.Valid != (tc.dueDate != "") || stored.Valid && stored.Time.Format(time.DateOnly) != tc.dueDate {
+				t.Errorf("stored due_date = %+v, want %q", stored, tc.dueDate)
+			}
+
+			got, ok, err := s.Get("t1")
+			if err != nil || !ok || got.DueDate != tc.dueDate {
+				t.Errorf("Get: ok=%v err=%v todo=%+v, want due date %q", ok, err, got, tc.dueDate)
+			}
+			list, err := s.List()
+			if err != nil || len(list) != 1 || list[0].DueDate != tc.dueDate {
+				t.Errorf("List: err=%v todos=%+v, want due date %q", err, list, tc.dueDate)
+			}
+			page, _, err := s.ListPage(t.Context(), PageRequest{Limit: 1})
+			if err != nil || len(page) != 1 || page[0].DueDate != tc.dueDate {
+				t.Errorf("ListPage: err=%v todos=%+v, want due date %q", err, page, tc.dueDate)
+			}
+			updated, ok, err := s.Update("t1", "paid", true)
+			if err != nil || !ok || updated.DueDate != tc.dueDate {
+				t.Errorf("Update: ok=%v err=%v todo=%+v, want due date %q", ok, err, updated, tc.dueDate)
 			}
 		})
 	}

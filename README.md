@@ -8,25 +8,26 @@ consumer (`cmd/consumer`).
 
 ```text
  client
-   |  POST /todos  {"title": ...}   [Idempotency-Key: k]
+   |  POST /todos  {"title": ..., "due_date"?: ...}   [Idempotency-Key: k]
    v
 +-------------------------- API (main.go) ---------------------------+
 |  1. key given?  Redis SET NX idempotency:post-todos:k  (30s)       |
 |       taken, done      -> 201 + original todo (Idempotent-Replayed)|
-|       taken, in flight -> 409   other title or due_date -> 422    |
+|       taken, in flight -> 409   other title or due_date -> 422     |
 |       Redis error      -> 503                                      |
-|  2. publish TodoCreated{id,title,created_at}, 10s cap ------+      |
-|       fails -> release key, 502                             |      |
+|  2. publish TodoCreated{id,title,created_at,due_date?} -----+      |
+|       10s cap; fails -> release key, 502                    |      |
 |  3. add to in-memory store, record todo under key (24h)     |      |
-|  4. 201 {"id","title","done"}                               |      |
+|  4. 201 {"id","title","done","due_date"?}  (?: only if set) |      |
 +-------------------------------------------------------------|------+
                                                               v
                                                Kafka topic todos.created
                                                               |
 +------------------------ consumer (cmd/consumer) ------------|------+
 |  5. fetch message  <----------------------------------------+      |
+|       malformed or invalid (e.g. bad due_date) -> skip to step 8   |
 |  6. INSERT (event's created_at) ON CONFLICT (id) DO NOTHING        |
-|       fails -> same message retried (capped backoff), none after |
+|       fails -> same message retried (capped backoff), none after   |
 |  7. Redis DEL todos:durable:list   (failure only logged)           |
 |  8. commit offset                                                  |
 +--------------------------------------------------------------------+
@@ -97,6 +98,13 @@ between them, two consumers handling them at once, or a replay of either event
 all leave the todo absent: there is no need to wait before deleting. Apply
 migration 000003 before deploying the new consumer.
 
+For due dates, deploy in this order: migration 000004, every consumer, then
+the API. Without the migration, a new consumer cannot insert and a new API
+cannot read stored todos. An older consumer stores the todo without its date,
+and a replay does not add it. Events and rows from before this change have no
+date. To roll back, redeploy the old API, then the old consumer, and keep the
+column: `make db-migrate down` rolls back all migrations and drops `todos`.
+
 ## Endpoints
 
 | Method and path | Behaviour |
@@ -104,9 +112,9 @@ migration 000003 before deploying the new consumer.
 | `GET /todos` | This API process's in-memory collection; optional exact `done=true` (completed) or `done=false` (incomplete) filter, other present values return 400 |
 | `GET /todos/{id}` | Separate in-memory item lookup; `done` query parameters do not apply collection filtering or validation |
 | `GET /todos/summary` | Synchronous counts of this API process's in-memory todos; not a durable or cluster-wide aggregate |
-| `POST /todos` | Publish `todos.created`; optional `Idempotency-Key` header (max 255 chars); body max 1 MiB (413), title max 500 characters (400) |
+| `POST /todos` | Publish `todos.created`; optional `Idempotency-Key` header (max 255 chars); body max 1 MiB (413), title max 500 characters (400); optional `due_date` must be a real `YYYY-MM-DD` day, year 0001 or later (400) |
 | `DELETE /todos/{id}` | Empty ID returns 400. A local miss returns 404 without publishing. Publish failure or timeout (10 s cap) returns 502 and keeps the local todo. Success returns 204 before durable deletion is guaranteed. |
-| `PUT`, `PATCH /todos/{id}` | In-memory todos only; PUT and PATCH body max 1 MiB (413), title max 500 characters (400) |
+| `PUT`, `PATCH /todos/{id}` | In-memory todos only; PUT and PATCH body max 1 MiB (413), title max 500 characters (400); `due_date` as for `POST`, but PATCH also accepts `null` to clear it |
 | `GET /todos/durable` | One page of stored todos in ascending `created_at`, then `id` order |
 | `GET /todos/durable/stats` | Counts from the full durable list, cached in Redis for 30 seconds |
 
@@ -117,8 +125,10 @@ not read Postgres, Redis, Kafka, or another API process.
 ### GET /todos/durable
 
 The response is a JSON array with `id`, `title`, `done` and `created_at` on each
-todo. An empty page is `[]`. Without parameters you get the first 100 rows.
-Use `done=true` or `done=false` to filter before applying `limit` (1–100).
+todo, and `due_date` only on rows that have one. Later `PUT` and `PATCH`
+changes do not reach this list. An empty page is `[]`. Without parameters you
+get the first 100 rows. Use `done=true` or `done=false` to filter before
+applying `limit` (1–100).
 
 For example, request `GET /todos/durable?done=false&limit=25`. If the response
 includes `X-Next-Cursor`, copy its opaque value into `after` on the next request.

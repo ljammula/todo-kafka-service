@@ -24,7 +24,14 @@ type Todo struct {
 	Title     string    `json:"title"`
 	Done      bool      `json:"done"`
 	CreatedAt time.Time `json:"created_at"`
+	DueDate   string    `json:"due_date,omitempty"` // YYYY-MM-DD; "" means none
 }
+
+// dueDateColumn uses to_char because the driver returns a DATE as a timestamp.
+const dueDateColumn = `COALESCE(to_char(due_date, 'YYYY-MM-DD'), '')`
+
+// todoColumns is what scanTodos reads.
+const todoColumns = `id, title, done, created_at, ` + dueDateColumn
 
 // Store is a connection pool against one Postgres database whose schema
 // has already been migrated.
@@ -58,7 +65,7 @@ func (s *Store) Close() error { return s.db.Close() }
 
 // List returns every todo, oldest first.
 func (s *Store) List() ([]Todo, error) {
-	rows, err := s.db.Query(`SELECT id, title, done, created_at FROM todos ORDER BY created_at, id`)
+	rows, err := s.db.QueryContext(context.Background(), `SELECT `+todoColumns+` FROM todos ORDER BY created_at, id`)
 	if err != nil {
 		return nil, fmt.Errorf("query todos: %w", err)
 	}
@@ -75,7 +82,7 @@ func scanTodos(rows *sql.Rows) ([]Todo, error) {
 	out := []Todo{}
 	for rows.Next() {
 		var t Todo
-		if err := rows.Scan(&t.ID, &t.Title, &t.Done, &t.CreatedAt); err != nil {
+		if err := rows.Scan(&t.ID, &t.Title, &t.Done, &t.CreatedAt, &t.DueDate); err != nil {
 			return nil, fmt.Errorf("scan todo: %w", err)
 		}
 		out = append(out, t)
@@ -93,18 +100,20 @@ func scanTodos(rows *sql.Rows) ([]Todo, error) {
 // eventually lands durably. ON CONFLICT DO NOTHING makes this idempotent
 // against Kafka's own at-least-once redelivery -- cmd/consumer relies on
 // that to safely retry a message it isn't sure committed. A zero createdAt
-// means "unknown" and records the insert time instead. An id whose delete
-// was already applied (see DeleteContext) is not inserted.
-func (s *Store) AddWithID(id, title string, createdAt time.Time) error {
+// means "unknown" and records the insert time instead; an empty dueDate means
+// none. An id whose delete was already applied (see DeleteContext) is not
+// inserted.
+func (s *Store) AddWithID(id, title string, createdAt time.Time, dueDate string) error {
 	at := sql.NullTime{Time: createdAt, Valid: !createdAt.IsZero()}
+	due := sql.NullString{String: dueDate, Valid: dueDate != ""}
 	ctx := context.Background()
 	err := s.inLockedTx(ctx, id, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx,
-			`INSERT INTO todos (id, title, done, created_at)
-			SELECT $1, $2, false, COALESCE($3, now())
+			`INSERT INTO todos (id, title, done, created_at, due_date)
+			SELECT $1, $2, false, COALESCE($3, now()), $4::date
 			WHERE NOT EXISTS (SELECT 1 FROM deleted_todos WHERE id = $1)
 			ON CONFLICT (id) DO NOTHING`,
-			id, title, at,
+			id, title, at, due,
 		)
 		return err
 	})
@@ -137,8 +146,8 @@ func (s *Store) inLockedTx(ctx context.Context, id string, fn func(*sql.Tx) erro
 
 func (s *Store) Get(id string) (Todo, bool, error) {
 	var t Todo
-	t.ID = id
-	err := s.db.QueryRow(`SELECT title, done, created_at FROM todos WHERE id = $1`, id).Scan(&t.Title, &t.Done, &t.CreatedAt)
+	err := s.db.QueryRowContext(context.Background(), `SELECT `+todoColumns+` FROM todos WHERE id = $1`, id).
+		Scan(&t.ID, &t.Title, &t.Done, &t.CreatedAt, &t.DueDate)
 	if err == sql.ErrNoRows {
 		return Todo{}, false, nil
 	}
@@ -150,10 +159,10 @@ func (s *Store) Get(id string) (Todo, bool, error) {
 
 func (s *Store) Update(id, title string, done bool) (Todo, bool, error) {
 	t := Todo{ID: id, Title: title, Done: done}
-	err := s.db.QueryRow(
-		`UPDATE todos SET title = $1, done = $2 WHERE id = $3 RETURNING created_at`,
+	err := s.db.QueryRowContext(context.Background(),
+		`UPDATE todos SET title = $1, done = $2 WHERE id = $3 RETURNING created_at, `+dueDateColumn,
 		title, done, id,
-	).Scan(&t.CreatedAt)
+	).Scan(&t.CreatedAt, &t.DueDate)
 	if err == sql.ErrNoRows {
 		return Todo{}, false, nil
 	}
@@ -211,7 +220,7 @@ func (s *Store) ListPage(ctx context.Context, req PageRequest) ([]Todo, *Positio
 	if req.Limit < 1 {
 		return nil, nil, fmt.Errorf("query todo page: limit must be positive")
 	}
-	const filtered = `SELECT id, title, done, created_at FROM todos
+	const filtered = `SELECT ` + todoColumns + ` FROM todos
 		WHERE ($1::boolean IS NULL OR done = $1)`
 	const ordered = ` ORDER BY created_at, id LIMIT $2`
 	var rows *sql.Rows
