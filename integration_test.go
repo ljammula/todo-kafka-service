@@ -92,7 +92,7 @@ func TestDurableStoreRoundTrip(t *testing.T) {
 
 	id := fmt.Sprintf("verify-integration-%d", time.Now().UnixNano())
 	const title = "integration round trip"
-	if err := ds.AddWithID(id, title, time.Time{}); err != nil {
+	if err := ds.AddWithID(id, title, time.Time{}, ""); err != nil {
 		t.Fatalf("AddWithID: %v", err)
 	}
 	t.Cleanup(func() { ds.Delete(id) })
@@ -136,6 +136,7 @@ func TestKafkaPublisherRoundTrip(t *testing.T) {
 		ID:        fmt.Sprintf("verify-integration-%d", time.Now().UnixNano()),
 		Title:     "kafka round trip",
 		CreatedAt: time.Now().UTC(),
+		DueDate:   "2026-12-31",
 	}
 	if err := pub.Publish(ctx, want); err != nil {
 		t.Fatalf("Publish: %v", err)
@@ -162,7 +163,7 @@ func TestKafkaPublisherRoundTrip(t *testing.T) {
 	if err := json.Unmarshal(msg.Value, &got); err != nil {
 		t.Fatalf("unmarshal round-tripped message: %v", err)
 	}
-	if got.ID != want.ID || got.Title != want.Title || !got.CreatedAt.Equal(want.CreatedAt) {
+	if got.ID != want.ID || got.Title != want.Title || !got.CreatedAt.Equal(want.CreatedAt) || got.DueDate != want.DueDate {
 		t.Fatalf("round-tripped event mismatch: want %+v got %+v", want, got)
 	}
 	if string(msg.Key) != want.ID || msg.Topic != topic {
@@ -215,7 +216,7 @@ func TestDurableStatsHTTPThroughListCache(t *testing.T) {
 		fmt.Sprintf("verify-integration-stats-c-%d", time.Now().UnixNano()),
 	}
 	for i, id := range ids {
-		if err := ds.AddWithID(id, fmt.Sprintf("stats %d", i), time.Time{}); err != nil {
+		if err := ds.AddWithID(id, fmt.Sprintf("stats %d", i), time.Time{}, ""); err != nil {
 			t.Fatalf("AddWithID: %v", err)
 		}
 		t.Cleanup(func() { ds.Delete(id) })
@@ -470,7 +471,7 @@ func TestDurableListCacheReadThroughAndInvalidate(t *testing.T) {
 	}
 
 	first := fmt.Sprintf("verify-integration-cache-a-%d", time.Now().UnixNano())
-	if err := ds.AddWithID(first, "cached", time.Time{}); err != nil {
+	if err := ds.AddWithID(first, "cached", time.Time{}, ""); err != nil {
 		t.Fatalf("AddWithID: %v", err)
 	}
 	t.Cleanup(func() { ds.Delete(first) })
@@ -483,7 +484,7 @@ func TestDurableListCacheReadThroughAndInvalidate(t *testing.T) {
 	}
 
 	second := fmt.Sprintf("verify-integration-cache-b-%d", time.Now().UnixNano())
-	if err := ds.AddWithID(second, "not yet visible", time.Time{}); err != nil {
+	if err := ds.AddWithID(second, "not yet visible", time.Time{}, ""); err != nil {
 		t.Fatalf("AddWithID: %v", err)
 	}
 	t.Cleanup(func() { ds.Delete(second) })
@@ -526,7 +527,7 @@ func TestListCacheHealsUndecodableValue(t *testing.T) {
 	t.Cleanup(func() { cache.InvalidateDurableList(ctx, rdb) })
 
 	id := fmt.Sprintf("verify-integration-cache-bad-%d", time.Now().UnixNano())
-	if err := ds.AddWithID(id, "heals", time.Time{}); err != nil {
+	if err := ds.AddWithID(id, "heals", time.Time{}, ""); err != nil {
 		t.Fatalf("AddWithID: %v", err)
 	}
 	t.Cleanup(func() { ds.Delete(id) })
@@ -586,7 +587,7 @@ func TestDurableListCacheRefreshesPreTagEntry(t *testing.T) {
 	t.Cleanup(func() { cache.InvalidateDurableList(ctx, rdb) })
 
 	id := fmt.Sprintf("verify-integration-pretag-%d", time.Now().UnixNano())
-	if err := ds.AddWithID(id, "pre-tag", time.Time{}); err != nil {
+	if err := ds.AddWithID(id, "pre-tag", time.Time{}, ""); err != nil {
 		t.Fatalf("AddWithID: %v", err)
 	}
 	t.Cleanup(func() { ds.Delete(id) })
@@ -622,6 +623,50 @@ func TestDurableListCacheRefreshesPreTagEntry(t *testing.T) {
 	}
 }
 
+// TestListCacheDueDate: an entry cached before due dates existed is still
+// served, and the entry that replaces it keeps the date.
+func TestListCacheDueDate(t *testing.T) {
+	rdb := connectRedis(t)
+	ctx := context.Background()
+	ds := pageStore(t)
+	t.Cleanup(func() {
+		if err := cache.InvalidateDurableList(ctx, rdb); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+	})
+
+	id := fmt.Sprintf("verify-integration-cache-due-%d", time.Now().UnixNano())
+	if err := ds.AddWithID(id, "from postgres", time.Time{}, "2026-12-31"); err != nil {
+		t.Fatalf("AddWithID: %v", err)
+	}
+	old := fmt.Sprintf(`[{"id":%q,"title":"from redis","done":false,"created_at":"2026-01-02T03:04:05Z"}]`, id)
+	if err := rdb.Set(ctx, cache.DurableListKey, old, time.Minute).Err(); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	lister := cache.NewListCache(rdb, ds, time.Minute)
+	requireList := func(step, title, dueDate string) {
+		t.Helper()
+		todos, err := lister.List()
+		if err != nil || len(todos) != 1 || todos[0].Title != title || todos[0].DueDate != dueDate {
+			t.Fatalf("%s: err=%v todos=%+v, want title %q and due date %q", step, err, todos, title, dueDate)
+		}
+	}
+
+	requireList("entry without due_date", "from redis", "")
+	if err := cache.InvalidateDurableList(ctx, rdb); err != nil {
+		t.Fatalf("InvalidateDurableList: %v", err)
+	}
+	requireList("miss", "from postgres", "2026-12-31")
+	if raw := rdb.Get(ctx, cache.DurableListKey).Val(); !strings.Contains(raw, `"due_date":"2026-12-31"`) {
+		t.Fatalf("new cache entry has no due date: %s", raw)
+	}
+	// The old title shows that this read came from Redis.
+	if _, ok, err := ds.Update(id, "changed since", false); err != nil || !ok {
+		t.Fatalf("Update: ok=%v err=%v", ok, err)
+	}
+	requireList("hit", "from postgres", "2026-12-31")
+}
+
 func TestDurableDelete(t *testing.T) {
 	ds, err := pgstore.New(requireEnv(t, "TODO_DATABASE_URL"))
 	if err != nil {
@@ -630,7 +675,7 @@ func TestDurableDelete(t *testing.T) {
 	defer ds.Close()
 	id := fmt.Sprintf("delete-%d", time.Now().UnixNano())
 	for _, key := range []string{id, id + "keep"} {
-		if err := ds.AddWithID(key, "test", time.Time{}); err != nil {
+		if err := ds.AddWithID(key, "test", time.Time{}, ""); err != nil {
 			t.Fatal(err)
 		}
 		defer func() {
@@ -721,7 +766,7 @@ func pageStore(t *testing.T) *pgstore.Store {
 
 func addPageTodo(t *testing.T, ds *pgstore.Store, id string, at time.Time) {
 	t.Helper()
-	if err := ds.AddWithID(id, "page fixture", at); err != nil {
+	if err := ds.AddWithID(id, "page fixture", at, ""); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {

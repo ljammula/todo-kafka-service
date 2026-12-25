@@ -20,7 +20,7 @@ type messageSource interface {
 
 type todoStore interface {
 	DeleteContext(context.Context, string) (bool, error)
-	AddWithID(id, title string, createdAt time.Time) error
+	AddWithID(id, title string, createdAt time.Time, dueDate string) error
 }
 
 var (
@@ -106,7 +106,7 @@ func (c *consumer) decode(msg kafka.Message) (func(context.Context) error, strin
 			return nil, "invalid"
 		}
 		return func(context.Context) error {
-			if err := c.store.AddWithID(evt.ID, evt.Title, evt.CreatedAt); err != nil {
+			if err := c.store.AddWithID(evt.ID, evt.Title, evt.CreatedAt, string(evt.DueDate)); err != nil {
 				return fmt.Errorf("insert todo: %w", err)
 			}
 			return nil

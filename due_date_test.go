@@ -28,9 +28,37 @@ func TestCreateDueDate(t *testing.T) {
 	checkDate(t, s, path, "GET", "", 200, `"2026-12-31"`)
 }
 
+func TestCreatePublishesDueDate(t *testing.T) {
+	for _, tc := range []struct{ name, body, want string }{
+		{"with a date", `{"title":"dated","due_date":"2026-12-31"}`, `"2026-12-31"`},
+		{"without a date", `{"title":"none"}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestServer()
+			recorder := &recordingPublisher{}
+			s.publisher = recorder
+			checkDate(t, s, "", "POST", tc.body, 201, tc.want)
+			if len(recorder.events) != 1 {
+				t.Fatalf("published %d events, want 1", len(recorder.events))
+			}
+			raw, err := json.Marshal(recorder.events[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			var evt map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &evt); err != nil {
+				t.Fatal(err)
+			}
+			if got, ok := evt["due_date"]; string(got) != tc.want || ok != (tc.want != "") {
+				t.Errorf("event %s, want due_date %s", raw, tc.want)
+			}
+		})
+	}
+}
+
 func TestInvalidDueDate(t *testing.T) {
 	for _, method := range []string{"POST", "PUT", "PATCH"} {
-		for _, date := range []string{`"2026-02-29"`, `"2026-1-01"`, `""`, `42`, `null`} {
+		for _, date := range []string{`"2026-02-29"`, `"2026-1-01"`, `""`, `42`, `null`, `"0000-01-01"`} {
 			if method == "PATCH" && date == "null" {
 				continue
 			}

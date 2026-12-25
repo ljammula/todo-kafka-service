@@ -9,7 +9,7 @@
 | `pgstore/` | Postgres access; each process opens at most 20 connections, callers past that wait |
 | `migrations/`, `internal/dbmigrate/`, `cmd/db-migrate/` | Embedded SQL migrations and the `golang-migrate` command |
 | `cache/` | Redis read-through cache for the durable list |
-| `event/` | Shared `TodoCreated` and `TodoDeleted` types and topic names |
+| `event/` | Shared `TodoCreated` and `TodoDeleted` types, the `Date` type both processes validate with, and topic names |
 | `docs/design-guide/go-service.md` | The team design guide buildgate's spec drafting and planning read (`design_guide: go-service` in `.factory.yml`) |
 
 Handlers live in package `main` and reach their dependencies through
@@ -23,7 +23,7 @@ separate service package.
 |---|---|
 | Processes | Two: the API and the consumer. The API keeps its own in-memory todos, so they are per process |
 | Write path | `POST /todos` publishes `todos.created` to Kafka; the consumer inserts into Postgres. A todo is durable only after the consumer has handled its event |
-| Delivery contract | At-least-once: the consumer inserts with `ON CONFLICT (id) DO NOTHING` unless the id was deleted, and commits the offset after the insert; a failed insert is retried in place, later messages wait; a malformed or invalid event (empty id, blank title) is committed without saving |
+| Delivery contract | At-least-once: the consumer inserts with `ON CONFLICT (id) DO NOTHING` unless the id was deleted, and commits the offset after the insert; a failed insert is retried in place, later messages wait; a malformed or invalid event (bad `due_date`, empty id, blank title) is committed without saving |
 | Cache | Redis, shared: `todos:durable:list`, TTL 30 s, deleted by the consumer after an insert or delete. A Redis error reads Postgres and skips the write-back |
 | Idempotency | `Idempotency-Key` on `POST /todos`: Redis claim for 30 s, result kept 24 h |
 | Timeouts in use | Redis cache call 100 ms; idempotency store call 2 s; Kafka publish 10 s |
@@ -48,6 +48,24 @@ After success the consumer attempts Redis eviction and commits even if
 eviction fails. Delete commits have 5 s, including skips for malformed
 messages, blank IDs or invalid timestamps. Commit failures are logged and
 may cause replay. The two topics are unordered, which the tombstone makes harmless.
+
+### Due date
+
+`event.Date` accepts a real `YYYY-MM-DD` day, year 0001 or later; the API
+returns 400 for anything else. Go also parses year 0000, but Postgres refuses
+it, and the consumer would retry that insert forever.
+
+The event's optional `due_date` is stored in a nullable `DATE` column
+(migration 000004), and `GET /todos/durable` returns it only for rows that have
+one. Older events and rows have none, and an older cached list still reads.
+`PUT` and `PATCH` change only the API's memory, so later changes do not reach
+the column. PATCH alone accepts `null`, which clears the date there.
+
+Deploy migration 000004, then every consumer, then the API. The new consumer
+and API both need the column. An older consumer drops the date, and a replay
+does not add it because the insert does nothing for an existing id. Roll back
+the API, then the consumer, and keep the column, which the old version ignores;
+`make db-migrate down` rolls back all migrations.
 
 ## Verification
 

@@ -4,9 +4,35 @@
 package event
 
 import (
+	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
+
+// Date is a calendar day as YYYY-MM-DD; "" means none.
+type Date string
+
+// UnmarshalJSON accepts only a real day, so the API and the consumer cannot
+// disagree on what a valid date is.
+func (d *Date) UnmarshalJSON(data []byte) error {
+	var value string
+	if err := json.Unmarshal(data, &value); err != nil {
+		return fmt.Errorf("decode date: %w", err)
+	}
+	t, err := time.Parse(time.DateOnly, value)
+	if err != nil {
+		return fmt.Errorf("parse date: %w", err)
+	}
+	// Go parses year 0000 but Postgres refuses it, and a refused insert
+	// would be retried forever.
+	if t.Year() < 1 {
+		return errors.New("year must be 0001 or later")
+	}
+	*d = Date(value)
+	return nil
+}
 
 // TodoCreated is published to TodosCreatedTopic on a successful
 // POST /todos, and consumed by cmd/consumer to materialize the same todo
@@ -19,6 +45,9 @@ type TodoCreated struct {
 	// for events published before the field existed; the consumer then
 	// falls back to the insert time.
 	CreatedAt time.Time `json:"created_at,omitzero"`
+	// DueDate is empty for a todo without one and for events published
+	// before the field existed.
+	DueDate Date `json:"due_date,omitempty"`
 }
 
 // Valid reports whether e can be stored: it has an id and a title that is
