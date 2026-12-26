@@ -93,7 +93,11 @@ func scanTodos(rows *sql.Rows) ([]Todo, error) {
 	return out, nil
 }
 
-// AddWithID inserts a todo under an id the caller already generated (the
+func (s *Store) AddWithID(id, title string, createdAt time.Time, dueDate string) error {
+	return s.AddWithIDContext(context.Background(), id, title, createdAt, dueDate)
+}
+
+// AddWithIDContext inserts a todo under an id the caller already generated (the
 // API generates it once, publishes it in the Kafka event, and this is the
 // consumer writing the same id back) rather than letting Postgres assign
 // one, so the id a client saw in the POST response is the same id that
@@ -103,10 +107,9 @@ func scanTodos(rows *sql.Rows) ([]Todo, error) {
 // means "unknown" and records the insert time instead; an empty dueDate means
 // none. An id whose delete was already applied (see DeleteContext) is not
 // inserted.
-func (s *Store) AddWithID(id, title string, createdAt time.Time, dueDate string) error {
+func (s *Store) AddWithIDContext(ctx context.Context, id, title string, createdAt time.Time, dueDate string) error {
 	at := sql.NullTime{Time: createdAt, Valid: !createdAt.IsZero()}
 	due := sql.NullString{String: dueDate, Valid: dueDate != ""}
-	ctx := context.Background()
 	err := s.inLockedTx(ctx, id, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx,
 			`INSERT INTO todos (id, title, done, created_at, due_date)
