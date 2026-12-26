@@ -5,9 +5,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/segmentio/kafka-go"
@@ -15,6 +18,11 @@ import (
 	"todo-service/cache"
 	"todo-service/event"
 	"todo-service/pgstore"
+)
+
+const (
+	stopLimit  = 10 * time.Second // from the signal to the exit, whatever is stuck
+	closeLimit = 3 * time.Second  // for closing the clients
 )
 
 func main() {
@@ -33,13 +41,15 @@ func main() {
 	if err != nil {
 		log.Fatalf("connect to redis: %v", err)
 	}
-	defer rdb.Close()
 
 	store, err := pgstore.New(dsn)
 	if err != nil {
 		log.Fatalf("connect to postgres: %v", err)
 	}
-	defer store.Close()
+
+	// Not earlier: until here a signal must end the process by itself, because
+	// connecting can hang.
+	ctx := stopOnSignal(stopLimit)
 
 	reader := kafka.NewReader(kafka.ReaderConfig{
 		Brokers:     brokers,
@@ -52,8 +62,10 @@ func main() {
 		// silently consuming nothing forever. Found live: exactly this
 		// sequence, against the real docker-compose broker.
 		WatchPartitionChanges: true,
+		// Close waits for the fetch in flight, which the broker holds for up
+		// to MaxWait. The default, 10 s, is longer than closeLimit.
+		MaxWait: 2 * time.Second,
 	})
-	defer reader.Close()
 
 	log.Print("todo-consumer: reading create and delete events, writing to postgres")
 
@@ -68,7 +80,40 @@ func main() {
 		base: 500 * time.Millisecond,
 		max:  10 * time.Second,
 	}
-	log.Fatalf("consumer: %v", c.Run(context.Background()))
+	if err := c.Run(ctx); !stopped(ctx, err) {
+		log.Fatalf("consumer: %v", err)
+	}
+	exitAfter(closeLimit)
+	if err := errors.Join(reader.Close(), store.Close(), rdb.Close()); err != nil {
+		log.Printf("todo-consumer: close clients: %v", err)
+	}
+}
+
+// stopOnSignal returns a context that the first SIGTERM or interrupt ends.
+// A second signal, or limit running out, ends the process.
+func stopOnSignal(limit time.Duration) context.Context {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	context.AfterFunc(ctx, func() {
+		stop() // the next signal gets its default action back
+		exitAfter(limit)
+		log.Print("todo-consumer: stopping")
+	})
+	return ctx
+}
+
+// exitAfter ends the process with 0 if a stop still runs after limit: a save
+// can stay blocked on a silent Postgres although its context ended. That loses
+// nothing, because an uncommitted message is read again.
+func exitAfter(limit time.Duration) {
+	time.AfterFunc(limit, func() {
+		log.Print("todo-consumer: stop takes too long, exiting")
+		os.Exit(0)
+	})
+}
+
+// stopped reports whether Run ended because of the signal.
+func stopped(ctx context.Context, err error) bool {
+	return ctx.Err() != nil && errors.Is(err, context.Canceled)
 }
 
 func getenv(key, def string) string {

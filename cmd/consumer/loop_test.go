@@ -25,6 +25,8 @@ type fakeWorld struct {
 	log       []string
 	commits   []string
 	onFail    func()
+	onFetch   func()
+	onSave    func(context.Context) error
 	commitErr error
 }
 
@@ -35,13 +37,16 @@ func (w *fakeWorld) FetchMessage(context.Context) (kafka.Message, error) {
 	m := w.queue[0]
 	w.queue = w.queue[1:]
 	w.log = append(w.log, "fetch "+string(m.Key))
+	if w.onFetch != nil {
+		w.onFetch()
+	}
 	return m, nil
 }
 
 func (w *fakeWorld) CommitMessages(ctx context.Context, msgs ...kafka.Message) error {
 	for _, m := range msgs {
-		if w.t != nil && string(m.Key) == "D" {
-			if m.Topic != "team.deleted" || m.Offset != 42 {
+		if w.t != nil {
+			if string(m.Key) == "D" && (m.Topic != "team.deleted" || m.Offset != 42) {
 				w.t.Error("committed wrong record")
 			}
 			checkDeadline(w.t, ctx, 5*time.Second)
@@ -52,8 +57,11 @@ func (w *fakeWorld) CommitMessages(ctx context.Context, msgs ...kafka.Message) e
 	return w.commitErr
 }
 
-func (w *fakeWorld) AddWithID(id, _ string, _ time.Time, _ string) error {
+func (w *fakeWorld) AddWithIDContext(ctx context.Context, id, _ string, _ time.Time, _ string) error {
 	w.log = append(w.log, "store "+id)
+	if w.onSave != nil {
+		return w.onSave(ctx)
+	}
 	if w.failures[id] > 0 {
 		w.failures[id]--
 		if w.onFail != nil {
@@ -153,6 +161,65 @@ func TestRunCancelledDuringBackoff(t *testing.T) {
 	}
 	if len(w.commits) != 0 {
 		t.Errorf("commits = %v, want none", w.commits)
+	}
+}
+
+func TestRunStop(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(w *fakeWorld, stop func())
+		want  string
+	}{
+		{"save is retried", func(w *fakeWorld, stop func()) {
+			w.onSave = func(context.Context) error {
+				stop()
+				return errors.New("postgres down")
+			}
+		}, "[fetch A store A]"},
+		{"save blocks until its context ends", func(w *fakeWorld, stop func()) {
+			w.onSave = func(ctx context.Context) error {
+				stop()
+				select {
+				case <-ctx.Done():
+					// Like lib/pq, whose error does not wrap context.Canceled.
+					return errors.New("canceling statement due to user request")
+				case <-time.After(2 * time.Second):
+					w.t.Error("the stop did not reach the save")
+					return nil
+				}
+			}
+		}, "[fetch A store A]"},
+		{"message returned after the stop", func(w *fakeWorld, stop func()) {
+			w.onFetch = stop
+		}, "[fetch A]"},
+		{"save succeeds as the stop comes", func(w *fakeWorld, stop func()) {
+			w.onSave = func(context.Context) error {
+				stop()
+				return nil
+			}
+		}, "[fetch A store A invalidate commit A fetch B]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Go picks at random between an ended context and a due retry, so one run proves little.
+			for range 100 {
+				ctx, stop := context.WithCancel(t.Context())
+				defer stop()
+				w := &fakeWorld{t: t, queue: []kafka.Message{todoMsg(t, "A"), todoMsg(t, "B")}}
+				tc.setup(w, stop)
+				c := newConsumer(w, nil)
+				c.base, c.max = 0, 0
+				c.invalidate = func(ctx context.Context) error {
+					w.log = append(w.log, "invalidate")
+					if ctx.Err() != nil {
+						t.Error("invalidate got an ended context")
+					}
+					return nil
+				}
+				if err := c.Run(ctx); !errors.Is(err, context.Canceled) || fmt.Sprint(w.log) != tc.want {
+					t.Fatalf("got %v, %v want %s, %v", w.log, err, tc.want, context.Canceled)
+				}
+			}
+		})
 	}
 }
 

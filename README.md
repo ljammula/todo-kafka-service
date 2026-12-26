@@ -68,6 +68,30 @@ docker compose up -d
 make db-migrate up
 ```
 
+## Stopping the consumer
+
+SIGTERM or an interrupt stops the consumer. A container needs `docker stop -t 20`:
+the default kills it after 10 seconds, which can cut a stop short.
+
+| When the signal comes | What happens |
+|---|---|
+| Still connecting to Redis or Postgres | Ends at once, by the signal |
+| Waiting for a message | Closes its clients, exits 0 in about 1 s |
+| A save is running, retried or waiting for a lock | Cancels the save, does not commit the message, exits 0 in about 1 s |
+| A save just succeeded | Commits the message first (at most 5 s), then exits 0 |
+| A second signal | Ends at once, by the signal |
+
+Closing the clients may take 3 s and the whole stop 10 s. When either limit runs
+out, the consumer logs `stop takes too long`, exits 0 and leaves its clients
+open; the next consumer may then wait up to 30 s before it reads. A message that
+was not committed is read again after a restart.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Stopped by a signal |
+| 1 | Could not start, or could not read from Kafka |
+| 143 (SIGTERM), 130 (interrupt) | Ended by the signal itself: during start-up, or by a second signal |
+
 ## Services
 
 | Service | Role | Local port | Required by |
