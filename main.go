@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -656,7 +657,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("connect to redis: %v", err)
 	}
-	defer rdb.Close()
+	clients := []io.Closer{rdb}
 	srv := &server{todos: NewStore(), idempotency: redisIdempotencyStore{rdb: rdb}, publisher: noopPublisher{}}
 	log.Printf("redis connected at %s", redisAddr)
 
@@ -665,7 +666,7 @@ func main() {
 	// configured behaves exactly as it did before Kafka was added.
 	if brokers := os.Getenv("KAFKA_BROKERS"); brokers != "" {
 		kp := NewKafkaPublisher(strings.Split(brokers, ","), os.Getenv("KAFKA_TOPIC"))
-		defer kp.Close()
+		clients = append(clients, kp)
 		srv.publisher = kp
 		log.Print("publishing to Kafka create and delete topics")
 	}
@@ -680,7 +681,7 @@ func main() {
 		if err != nil {
 			log.Printf("connect durable store: %v -- /todos/durable will be unavailable", err)
 		} else {
-			defer ds.Close()
+			clients = append(clients, ds)
 			srv.pager = ds
 			srv.durable = cache.NewListCache(rdb, ds, durableListCacheTTL)
 			log.Printf("durable store connected, stats list cached in Redis for %s", durableListCacheTTL)
@@ -692,9 +693,15 @@ func main() {
 	if port == "" {
 		port = "8080"
 	}
-	fmt.Printf("listening on :%s\n", port)
-	if err := http.ListenAndServe(":"+port, nil); err != nil {
+	ln, err := new(net.ListenConfig).Listen(context.Background(), "tcp", ":"+port)
+	if err != nil {
 		log.Fatalf("listen on :%s: %v", port, err)
+	}
+	ctx := stopContext()
+	fmt.Printf("listening on :%s\n", port)
+	limits := stopLimits{drain: drainLimit, close: closeLimit}
+	if err := serveUntilStopped(ctx, newHTTPServer(http.DefaultServeMux), ln, limits, clients); err != nil {
+		log.Fatalf("serve API: %v", err)
 	}
 }
 

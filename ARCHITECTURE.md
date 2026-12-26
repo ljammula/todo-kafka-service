@@ -4,7 +4,7 @@
 
 | Path | What it is |
 |---|---|
-| `main.go`, `delete.go`, `id.go`, `idempotency.go`, `kafka.go`, `publisher.go`, `summary.go` | The API process (package `main`): HTTP handlers, the in-memory todo store, the idempotency store, the Kafka publisher |
+| `main.go`, `delete.go`, `id.go`, `idempotency.go`, `kafka.go`, `publisher.go`, `shutdown.go`, `summary.go` | The API process (package `main`): HTTP handlers, the in-memory todo store, the idempotency store, the Kafka publisher, the server and its clean stop |
 | `cmd/consumer/` | The consumer process: `todos.created` and `todos.deleted` events into Postgres |
 | `pgstore/` | Postgres access; each process opens at most 20 connections, callers past that wait |
 | `migrations/`, `internal/dbmigrate/`, `cmd/db-migrate/` | Embedded SQL migrations and the `golang-migrate` command |
@@ -26,8 +26,29 @@ separate service package.
 | Delivery contract | At-least-once: the consumer inserts with `ON CONFLICT (id) DO NOTHING` unless the id was deleted, and commits the offset after the insert; a failed insert is retried in place, later messages wait; a malformed or invalid event (bad `due_date`, empty id, blank title) is committed without saving |
 | Cache | Redis, shared: `todos:durable:list`, TTL 30 s, deleted by the consumer after an insert or delete. A Redis error reads Postgres and skips the write-back |
 | Idempotency | `Idempotency-Key` on `POST /todos`: Redis claim for 30 s, result kept 24 h |
-| Timeouts in use | Redis cache call 100 ms; idempotency store call 2 s; Kafka publish 10 s |
+| Timeouts in use | Redis cache call 100 ms; idempotency store call 2 s; Kafka publish 10 s; API request headers 5 s; API stop 15 s for running requests, then 1 s to close the clients |
 | Other services called | None |
+
+### Stopping the API
+
+The API registers for SIGTERM and interrupt once its port is open. Until then
+Go's default action ends the process, even while Redis or Postgres hangs. On
+the first signal `serveUntilStopped` (`shutdown.go`):
+
+1. Refuses new connections and waits up to 15 s for running requests.
+2. Closes the Postgres, Kafka and Redis clients, up to 1 s in total. Kafka's
+   `Close` can hang: it waits for batches still being written. A `Close` that
+   returns an error is only logged.
+3. Exits 0.
+
+If requests are still running after 15 s, it closes their connections, logs
+that it gave up and exits 1. It waits for no handler and closes no client, so a
+publish still running may or may not have reached Kafka. If a client's `Close`
+hangs, it exits 1 after that 1 s. Either way the process has ended within 17 s
+of the signal. A second signal exits 1 at once.
+
+`docker stop` kills after 10 s by default; use `docker stop -t 20`. The
+consumer does not handle signals.
 
 ### Deletion
 
