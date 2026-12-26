@@ -26,7 +26,7 @@ separate service package.
 | Delivery contract | At-least-once: the consumer inserts with `ON CONFLICT (id) DO NOTHING` unless the id was deleted, and commits the offset after the insert; a failed insert is retried in place, later messages wait; a malformed or invalid event (bad `due_date`, empty id, blank title) is committed without saving |
 | Cache | Redis, shared: `todos:durable:list`, TTL 30 s, deleted by the consumer after an insert or delete. A Redis error reads Postgres and skips the write-back |
 | Idempotency | `Idempotency-Key` on `POST /todos`: Redis claim for 30 s, result kept 24 h |
-| Timeouts in use | Redis cache call 100 ms; idempotency store call 2 s; Kafka publish 10 s |
+| Timeouts in use | Redis cache call 100 ms; idempotency store call 2 s; Kafka publish 10 s; consumer offset commit 5 s, closing its clients 3 s, its whole stop 10 s |
 | Other services called | None |
 
 ### Deletion
@@ -45,9 +45,29 @@ concurrent consumer. Old events need no change; the table is added before use,
 so the previous version keeps working.
 SQL failures block later fetches during retries with 500 ms to 10 s backoff.
 After success the consumer attempts Redis eviction and commits even if
-eviction fails. Delete commits have 5 s, including skips for malformed
-messages, blank IDs or invalid timestamps. Commit failures are logged and
+eviction fails. Every commit has 5 s, for creates and deletes, including skips
+for malformed or invalid messages. Commit failures are logged and
 may cause replay. The two topics are unordered, which the tombstone makes harmless.
+
+### Stopping the consumer
+
+The first SIGTERM or interrupt ends the context that the fetch and the save
+use; `README.md` lists what an operator sees.
+
+- **Not saved, not committed.** A message fetched after the signal is dropped. A
+  running or retried save is cancelled, also while it waits for the advisory
+  lock. Kafka delivers the message again after a restart.
+- **Saved, then committed.** The eviction (100 ms) and the commit (5 s) ignore
+  the signal, so a stop does not cause an avoidable repeat.
+- **10 s for the whole stop.** Ending the context is not enough: `lib/pq` keeps
+  reading from a Postgres that has gone silent. A timer then exits with 0, which
+  loses nothing because the message is not committed.
+- **3 s for closing the clients.** `Reader.Close` waits for the fetch in flight or
+  a running group join. The reader's `MaxWait` is 2 s, not the default 10 s, so
+  an idle consumer closes in about 1 s and leaves its group. One that does not
+  leave keeps its place until the 30 s session timeout.
+- **Start-up catches no signal.** Until Redis and Postgres are connected, a signal
+  ends the process itself, because connecting can hang.
 
 ### Due date
 

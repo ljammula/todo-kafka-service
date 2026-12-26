@@ -20,7 +20,7 @@ type messageSource interface {
 
 type todoStore interface {
 	DeleteContext(context.Context, string) (bool, error)
-	AddWithID(id, title string, createdAt time.Time, dueDate string) error
+	AddWithIDContext(ctx context.Context, id, title string, createdAt time.Time, dueDate string) error
 }
 
 var (
@@ -39,10 +39,17 @@ type consumer struct {
 	base, max        time.Duration // backoff between failed saves
 }
 
-// Run handles messages until fetching fails or ctx ends.
+// commitLimit caps one offset commit, also after ctx has ended.
+const commitLimit = 5 * time.Second
+
+// Run handles messages until fetching fails or ctx ends. A stop leaves the
+// current message uncommitted, so it is read again, unless it is already saved.
 func (c *consumer) Run(ctx context.Context) error {
 	for {
 		msg, err := c.src.FetchMessage(ctx)
+		if err == nil {
+			err = ctx.Err() // the reader can still return a message after ctx ends
+		}
 		if err != nil {
 			return fmt.Errorf("fetch message: %w", err)
 		}
@@ -52,8 +59,9 @@ func (c *consumer) Run(ctx context.Context) error {
 	}
 }
 
-// handle returns an error only when ctx ends while a save is being retried;
-// skipped-message, cache and commit failures are logged.
+// handle returns an error only when ctx ends before the message is saved;
+// skipped-message, cache and commit failures are logged. Once it is saved, the
+// eviction and the commit ignore the end of ctx: a stop must not cause a repeat.
 func (c *consumer) handle(ctx context.Context, msg kafka.Message) error {
 	write, reason := c.decode(msg)
 	if reason != "" {
@@ -63,16 +71,13 @@ func (c *consumer) handle(ctx context.Context, msg kafka.Message) error {
 			return fmt.Errorf("persist offset %d: %w", msg.Offset, err)
 		}
 		// Redis TTL bounds staleness even when eviction fails.
-		if err := c.invalidate(ctx); err != nil {
+		if err := c.invalidate(context.WithoutCancel(ctx)); err != nil {
 			log.Printf("invalidate durable list at offset %d: %v", msg.Offset, err)
 		}
 	}
-	if msg.Topic == c.deleted {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-	}
-	if err := c.src.CommitMessages(ctx, msg); err != nil {
+	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commitLimit)
+	defer cancel()
+	if err := c.src.CommitMessages(commitCtx, msg); err != nil {
 		log.Printf("commit offset %d: %v", msg.Offset, err)
 	}
 	return nil
@@ -105,8 +110,8 @@ func (c *consumer) decode(msg kafka.Message) (func(context.Context) error, strin
 		if !evt.Valid() {
 			return nil, "invalid"
 		}
-		return func(context.Context) error {
-			if err := c.store.AddWithID(evt.ID, evt.Title, evt.CreatedAt, string(evt.DueDate)); err != nil {
+		return func(ctx context.Context) error {
+			if err := c.store.AddWithIDContext(ctx, evt.ID, evt.Title, evt.CreatedAt, string(evt.DueDate)); err != nil {
 				return fmt.Errorf("insert todo: %w", err)
 			}
 			return nil
@@ -121,6 +126,9 @@ func (c *consumer) persist(ctx context.Context, write func(context.Context) erro
 		err := write(ctx)
 		if err == nil {
 			return nil
+		}
+		if ctx.Err() != nil {
+			return fmt.Errorf("save stopped: %w", ctx.Err())
 		}
 		delay := backoffDelay(attempt, c.base, c.max)
 		log.Printf("persist todo failed, retrying in %s", delay)
