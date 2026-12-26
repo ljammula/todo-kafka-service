@@ -88,6 +88,7 @@ use; `README.md` lists what an operator sees.
   leave keeps its place until the 30 s session timeout.
 - **Start-up catches no signal.** Until Redis and Postgres are connected, a signal
   ends the process itself, because connecting can hang.
+- **A second signal exits 1 at once,** also straight after the first.
 
 ### Due date
 

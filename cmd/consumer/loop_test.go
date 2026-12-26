@@ -171,11 +171,14 @@ func TestRunStop(t *testing.T) {
 		want  string
 	}{
 		{"save is retried", func(w *fakeWorld, stop func()) {
+			attempts := 0
 			w.onSave = func(context.Context) error {
-				stop()
+				if attempts++; attempts == 2 {
+					stop()
+				}
 				return errors.New("postgres down")
 			}
-		}, "[fetch A store A]"},
+		}, "[fetch A store A store A]"},
 		{"save blocks until its context ends", func(w *fakeWorld, stop func()) {
 			w.onSave = func(ctx context.Context) error {
 				stop()

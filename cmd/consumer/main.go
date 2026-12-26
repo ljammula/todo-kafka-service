@@ -90,14 +90,24 @@ func main() {
 }
 
 // stopOnSignal returns a context that the first SIGTERM or interrupt ends.
-// A second signal, or limit running out, ends the process.
+// A second signal ends the process at once with 1, and so does limit running
+// out, with 0.
 func stopOnSignal(limit time.Duration) context.Context {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := context.WithCancel(context.Background())
+	// Two slots, so a second signal straight after the first is not lost.
+	// signal.NotifyContext has only one and can drop it.
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 	context.AfterFunc(ctx, func() {
-		stop() // the next signal gets its default action back
 		exitAfter(limit)
 		log.Print("todo-consumer: stopping")
 	})
+	go func() {
+		<-signals
+		stop()
+		<-signals
+		os.Exit(1) // no log line first: a blocked stderr would hold up the exit
+	}()
 	return ctx
 }
 

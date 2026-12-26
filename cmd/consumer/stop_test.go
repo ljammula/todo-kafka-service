@@ -25,6 +25,7 @@ const (
 	forcedLog = "todo-consumer: stop takes too long"
 
 	exitedCleanly  = "exit status 0"
+	exitedAtOnce   = "exit status 1"
 	endedBySIGTERM = "signal: terminated"
 )
 
@@ -191,12 +192,25 @@ func TestSignalDuringStart(t *testing.T) {
 }
 
 func TestSecondSignal(t *testing.T) {
-	c := startChild(t, "stuck", limitVar+"=1m")
-	c.waitLog(stuckLog)
-	c.signal(syscall.SIGTERM)
-	c.waitLog(stopLog)
-	c.signal(syscall.SIGTERM)
-	c.waitExit(2*time.Second, endedBySIGTERM)
+	t.Run("while the stop runs", func(t *testing.T) {
+		c := startChild(t, "stuck", limitVar+"=1m")
+		c.waitLog(stuckLog)
+		c.signal(syscall.SIGTERM)
+		c.waitLog(stopLog)
+		c.signal(syscall.SIGTERM)
+		c.waitExit(2*time.Second, exitedAtOnce)
+	})
+
+	t.Run("straight after the first", func(t *testing.T) {
+		// Losing the second signal is a matter of timing, so one run proves little.
+		for range 20 {
+			c := startChild(t, "stuck", limitVar+"=1m")
+			c.waitLog(stuckLog)
+			c.signal(syscall.SIGTERM)
+			c.signal(os.Interrupt) // another kind: the system merges two pending SIGTERMs into one
+			c.waitExit(2*time.Second, exitedAtOnce)
+		}
+	})
 }
 
 func TestStopLimit(t *testing.T) {

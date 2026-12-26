@@ -95,7 +95,7 @@ the default kills it after 10 seconds, which can cut a stop short.
 | Waiting for a message | Closes its clients, exits 0 in about 1 s |
 | A save is running, retried or waiting for a lock | Cancels the save, does not commit the message, exits 0 in about 1 s |
 | A save just succeeded | Commits the message first (at most 5 s), then exits 0 |
-| A second signal | Ends at once, by the signal |
+| A second signal | Ends at once, exits 1 |
 
 Closing the clients may take 3 s and the whole stop 10 s. When either limit runs
 out, the consumer logs `stop takes too long`, exits 0 and leaves its clients
@@ -105,8 +105,8 @@ was not committed is read again after a restart.
 | Exit code | Meaning |
 |---|---|
 | 0 | Stopped by a signal |
-| 1 | Could not start, or could not read from Kafka |
-| 143 (SIGTERM), 130 (interrupt) | Ended by the signal itself: during start-up, or by a second signal |
+| 1 | Could not start, could not read from Kafka, or got a second signal |
+| 143 (SIGTERM), 130 (interrupt) | Ended by the signal itself, during start-up |
 
 ## Services
 
