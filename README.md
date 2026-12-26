@@ -61,6 +61,21 @@ REDIS_ADDR set and PING ok? --no--> exit 1
 pgstore.New: connect to the already-migrated Postgres database (at most 20 connections per process)
 ```
 
+Stopping the API, on SIGTERM or Ctrl-C (the consumer has no such stop):
+
+```text
+signal before the API listens --> ends at once
+signal --> refuse new connections, wait up to 15 s for running requests
+             finished in time -> close Postgres, Kafka and Redis (up to 1 s)
+                                   closed           -> exit 0
+                                   a Close hangs    -> exit 1
+             15 s are over    -> cut the connections that are left, exit 1
+second signal --> exit 1 at once
+```
+
+The process has ended within 17 s of the first signal. `docker stop` kills
+after 10 s by default, so give it more: `docker stop -t 20 <container>`.
+
 Apply schema changes separately before starting the service:
 
 ```sh
