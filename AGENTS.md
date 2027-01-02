@@ -46,10 +46,14 @@ It uses no secrets: mock external services in unit tests. Tests that need real A
 Every change meets `docs/engineering-standards.md` and the repository's own design guide if it has
 one (the guide wins where they differ). A change that works but breaks them is not done.
 
+## Skills
+
+The repo's skills are in `.agents/skills/<name>/SKILL.md`: read the one that fits before you start.
+
 ## Protected files
 
 Never edit, add or delete anything under these paths. The workflow refuses a change that does:
-`.github/`, `.claude/`, `.ticket-to-pr/`, `scripts/`, `backlog/`, `AGENTS.md`, `CLAUDE.md`,
+`.github/`, `.claude/`, `.agents/`, `.ticket-to-pr/`, `scripts/`, `backlog/`, `AGENTS.md`, `CLAUDE.md`,
 `docs/engineering-standards.md`, `docs/design-guide/`, `Makefile`, and lint settings in any folder:
 `.golangci.yml`, `ruff.toml`, `.ruff.toml`, `mypy.ini`, `.eslintrc*`, `eslint.config.*`.
 
@@ -72,6 +76,8 @@ Tickets are markdown files in `backlog/`.
 7. Finish by writing the summary file named in your instructions, at most 8 lines and no headings:
    what changed and why, the test that covers each acceptance criterion, and any assumption or open
    question. Do not restate the ticket or the gate result; the PR shows both.
+
+Lessons from past reviews, if present: `.agents/rules/*.md` (or a root `rules.md`) for builders and reviewers, the root `REVIEW.md` for reviewers only. When your prompt already holds them (a ticket-to-pr run), follow that text, not the files.
 
 ## Code Review Rules
 
